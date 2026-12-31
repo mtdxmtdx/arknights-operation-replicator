@@ -286,6 +286,9 @@ const PULSE_SETTLE_SAMPLE_LIMIT: u32 = 16;
 /// 单条 paused 可能是输入发出前已进入尺子管线的旧画面。
 const PULSE_PAUSED_CONFIRM_SAMPLES: u32 = 2;
 
+/// 与 afa-step-test 一致，未见 running 时先让 AFA 完成异步按键。
+const PULSE_PAUSED_GRACE: Duration = Duration::from_millis(250);
+
 /// 动作注入完成后，允许尺子短暂报告 0.2x 的新样本数。
 ///
 /// Skill / Retreat 的暂停态选中流程会让游戏经过一小段 0.2x_running /
@@ -475,6 +478,12 @@ impl Machine {
     /// 不可信或重复的样本会被静默丢弃 —— 这是正确性的关键：
     /// 光标遮挡时 `elapsed` 保持旧值，当成"没推进"会让脉冲整定器越调越大。
     pub fn observe(&mut self, view: &FrameView) -> bool {
+        // 保留不带时钟的离线回放接口。实机由 Runner 提供派发后的单调时间。
+        self.observe_with_pulse_age(view, Duration::MAX)
+    }
+
+    /// pulse_age 从本次热键派发返回时开始计时，仅影响未见 running 的暂停回执。
+    pub fn observe_with_pulse_age(&mut self, view: &FrameView, pulse_age: Duration) -> bool {
         if self.phase == Phase::Aborted || self.phase == Phase::Finished {
             return false;
         }
@@ -485,6 +494,7 @@ impl Machine {
         self.last_frame_id = view.frame_id;
 
         if !view.trustworthy {
+            self.pulse_paused_samples = 0;
             log::trace!(
                 "dropping untrustworthy sample at frame_id {} ({})",
                 view.frame_id,
@@ -558,17 +568,28 @@ impl Machine {
         }
 
         match self.phase {
-            Phase::Cruising | Phase::Stepping => self.observe_running(view),
+            Phase::Cruising | Phase::Stepping => self.observe_running(view, pulse_age),
             _ => {}
         }
         true
     }
 
-    fn observe_running(&mut self, view: &FrameView) {
+    fn observe_running(&mut self, view: &FrameView, pulse_age: Duration) {
         let Some(target) = self.target() else {
             return;
         };
         self.cursor = view.elapsed;
+
+        // 宽限期内的旧暂停不能结算，也不能耗尽 16 条样本的收尾预算。
+        // 越帧仍须立即中止，见到 running 后的首条暂停也仍可直接确认。
+        if self.pulse_in_flight
+            && !self.pulse_seen_running
+            && view.paused == Some(true)
+            && pulse_age < PULSE_PAUSED_GRACE
+            && self.cursor <= target
+        {
+            return;
+        }
 
         // 尺子既可能正常看到 running → paused，也可能先吐出一条脉冲前已进入
         // 分析管线的旧 paused。后者不能立即结算，否则下一条真实 running 到来时
@@ -1048,6 +1069,47 @@ mod tests {
         m.observe(&view(14, 60, true));
         assert_eq!(m.step_stats().pulses, 1);
         assert_eq!(m.next_command(), Command::Execute { index: 1 });
+    }
+
+    #[test]
+    fn paused_only_pulse_needs_two_fresh_samples_after_grace() {
+        let mut m = machine_at_zero();
+        m.completed(Completion::ActionExecuted);
+        assert!(m.observe(&view(10, 59, true)));
+        assert_eq!(m.next_command(), Command::Pulse);
+        m.completed(Completion::PulseSent);
+        // 120Hz 采样可在 250ms 内超过 16 条，不能消耗收尾预算。
+        for id in 11..=40 {
+            assert!(
+                m.observe_with_pulse_age(&view(id, 59, true), Duration::from_millis((id - 10) * 8))
+            );
+            assert!(matches!(m.next_command(), Command::AwaitFrame { .. }));
+        }
+        let age = PULSE_PAUSED_GRACE;
+        assert!(m.observe_with_pulse_age(&view(41, 59, true), age));
+        assert!(matches!(m.next_command(), Command::AwaitFrame { .. }));
+        let mut blocked = view(42, 59, true);
+        blocked.trustworthy = false;
+        assert!(!m.observe_with_pulse_age(&blocked, age));
+        assert!(m.observe_with_pulse_age(&view(43, 59, true), age));
+        assert!(matches!(m.next_command(), Command::AwaitFrame { .. }));
+        assert!(m.observe_with_pulse_age(&view(44, 59, true), age));
+        assert_eq!(m.next_command(), Command::Pulse);
+        assert_eq!(m.tuner().zero_frame_pulses, 1);
+    }
+
+    #[test]
+    fn pulse_grace_never_masks_an_overshoot() {
+        let mut m = machine_at_zero();
+        m.completed(Completion::ActionExecuted);
+        assert!(m.observe(&view(10, 59, true)));
+        assert_eq!(m.next_command(), Command::Pulse);
+        m.completed(Completion::PulseSent);
+        m.observe_with_pulse_age(&view(11, 61, true), Duration::ZERO);
+        assert!(matches!(
+            m.abort_reason(),
+            Some(AbortReason::OvershotTarget { actual: 61, .. })
+        ));
     }
 
     #[test]
