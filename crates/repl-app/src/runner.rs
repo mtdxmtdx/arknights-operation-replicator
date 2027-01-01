@@ -979,6 +979,42 @@ where
     })
 }
 
+/// 仅汇总派发水位之后收到、但未通过确认的快照，不改变原有判定和超时。
+#[derive(Default)]
+struct ActionConfirmationTrace {
+    ignored: usize,
+    facing: usize,
+    blocked: usize,
+    last: Option<(u64, FrameView, bool)>,
+}
+
+impl ActionConfirmationTrace {
+    fn record(&mut self, frame_id: u64, view: FrameView, cursor_blocked: bool) {
+        self.ignored += 1;
+        self.facing += usize::from(view.battle_state == "adjusting_operator_facing");
+        self.blocked += usize::from(cursor_blocked);
+        self.last = Some((frame_id, view, cursor_blocked));
+    }
+
+    fn summary(&self) -> String {
+        match &self.last {
+            None => "未收到高于派发水位的样本（samples=0）".to_owned(),
+            Some((id, view, blocked)) => format!(
+                "未收到可确认的暂停样本（samples={} facing={} blocked={} last_frame_id={} \
+                 state={} elapsed={} trustworthy={} cursorBlocked={}）",
+                self.ignored,
+                self.facing,
+                self.blocked,
+                id,
+                view.battle_state,
+                view.elapsed,
+                view.trustworthy,
+                blocked
+            ),
+        }
+    }
+}
+
 /// 等待一条动作派发后的可信暂停样本。
 ///
 /// `on_new_sample` 在每条新 `frame_id` 被分类前调用，让 Runner 继续推进 Machine 的
@@ -994,6 +1030,7 @@ where
     F: FnMut(u64),
 {
     let deadline = Instant::now() + ACTION_CONFIRM_TIMEOUT;
+    let mut trace = ActionConfirmationTrace::default();
     let mut after_frame_id = min_frame_id;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1002,7 +1039,8 @@ where
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(anyhow!(
-                "动作确认超时：目标帧 {action_frame} 在派发后未收到新的暂停样本（min_frame_id={min_frame_id}）"
+                "动作确认超时：目标帧 {action_frame}（min_frame_id={min_frame_id}），{}",
+                trace.summary()
             ));
         }
         match frames.wait_next(after_frame_id, remaining.min(Duration::from_millis(200))) {
@@ -1018,7 +1056,10 @@ where
                 let view = to_view(&snapshot);
 
                 match classify_action_sample(&view, action_frame) {
-                    ActionSampleDecision::Ignore => continue,
+                    ActionSampleDecision::Ignore => {
+                        trace.record(frame_id, view, snapshot.cursor_blocked);
+                        continue;
+                    }
                     ActionSampleDecision::Confirm => return Ok((frame_id, view)),
                     ActionSampleDecision::Reject(reason) => {
                         return Err(anyhow!(
@@ -1275,6 +1316,28 @@ mod tests {
             classify_action_sample(&view, 60),
             ActionSampleDecision::Reject(ActionRejectReason::WrongFrame)
         );
+    }
+
+    #[test]
+    fn confirmation_trace_distinguishes_silence_from_facing_and_blocked_samples() {
+        let mut trace = ActionConfirmationTrace::default();
+        assert!(trace.summary().contains("samples=0"));
+
+        let mut blocked = snapshot_json("1x_paused", 13037, 10, true);
+        blocked.cursor_blocked = true;
+        let facing = snapshot_json("adjusting_operator_facing", 13037, 11, false);
+        for sample in [blocked, facing] {
+            let view = to_view(&sample);
+            assert!(matches!(
+                classify_action_sample(&view, 13037),
+                ActionSampleDecision::Ignore
+            ));
+            trace.record(sample.frame_id.unwrap(), view, sample.cursor_blocked);
+        }
+        let summary = trace.summary();
+        assert!(summary.contains("samples=2 facing=1 blocked=1"));
+        assert!(summary.contains("last_frame_id=11 state=adjusting_operator_facing"));
+        assert!(summary.contains("elapsed=13037 trustworthy=false cursorBlocked=false"));
     }
 
     #[test]
