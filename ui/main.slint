@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Arknights Operation Replicator contributors
 
-import { Button, ComboBox, ScrollView, LineEdit } from "std-widgets.slint";
+import { Button, ComboBox, ScrollView, LineEdit, Slider } from "std-widgets.slint";
 import { Theme, Dot, Field, SectionTitle, FieldLabel } from "theme.slint";
 
 /// 时间轴上的一行动作。
@@ -532,6 +532,14 @@ export component MainWindow inherits Window {
     in property <bool> can-continue;
     in property <[ActionRow]> actions;
 
+    // 执行设置。每次打开面板都从已保存的值开始，取消时丢弃草稿。
+    in-out property <int> frame-lead;
+    in property <int> min-frame-lead;
+    in property <int> max-frame-lead;
+    in property <int> default-frame-lead;
+    private property <bool> settings-visible;
+    private property <bool> execution-idle: !root.running && !root.settings-visible;
+
     // 风险确认式继续。详情由当前冻结快照和作业共同生成。
     in property <bool> continue-visible;
     in property <bool> continue-confirm-enabled;
@@ -618,7 +626,8 @@ export component MainWindow inherits Window {
     callback formation-confirm();
     callback formation-cancel();
     callback accept-disclaimer();
-    callback open-settings();
+    pure callback pause-grace(int) -> int;
+    callback save-frame-lead(int) -> string;
     callback switch-mode(bool);
     callback editor-new();
     callback editor-open();
@@ -681,13 +690,13 @@ export component MainWindow inherits Window {
                         TabButton {
                             text: "作业编辑";
                             active: root.editor-mode;
-                            enabled: !root.running;
+                            enabled: root.execution-idle;
                             clicked => { root.switch-mode(true); }
                         }
                         TabButton {
                             text: "复刻执行";
                             active: !root.editor-mode;
-                            enabled: !root.running;
+                            enabled: root.execution-idle;
                             clicked => { root.switch-mode(false); }
                         }
                     }
@@ -1789,23 +1798,23 @@ export component MainWindow inherits Window {
 
                     Button {
                         text: "装载作业";
-                        enabled: !root.running;
+                        enabled: root.execution-idle;
                         clicked => { root.load-job(); }
                     }
                     Button {
                         text: root.formation-scanning ? "扫描中…" : "扫描编队";
-                        enabled: !root.running && !root.formation-scanning;
+                        enabled: root.execution-idle && !root.formation-scanning;
                         clicked => { root.scan-formation(); }
                     }
                     Button {
                         text: "开始复刻";
                         primary: true;
-                        enabled: root.can-start && !root.running;
+                        enabled: root.can-start && root.execution-idle;
                         clicked => { root.start-run(); }
                     }
                     Button {
                         text: "继续";
-                        enabled: root.can-continue && !root.running;
+                        enabled: root.can-continue && root.execution-idle;
                         clicked => { root.request-continue(); }
                     }
                     Button {
@@ -1824,7 +1833,126 @@ export component MainWindow inherits Window {
                     }
                     Button {
                         text: "设置";
-                        clicked => { root.open-settings(); }
+                        enabled: root.execution-idle && !root.formation-scanning;
+                        clicked => { root.settings-visible = true; }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.settings-visible: Rectangle {
+        background: #000000cc;
+        TouchArea { }
+        settings := ModalCard {
+            host-width: root.width;
+            host-height: root.height;
+            max-card-width: 456px;
+            max-card-height: 316px;
+            property <float> draft: root.frame-lead;
+            property <int> frames: round(self.draft);
+            property <string> error;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                Text {
+                    text: "执行设置";
+                    color: Theme.text;
+                    font-size: 17px;
+                    font-weight: 700;
+                }
+                HRule { }
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: Theme.gap;
+                    Text {
+                        text: "提前暂停帧数";
+                        color: Theme.text;
+                        font-size: Theme.font-lg;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "−";
+                        width: 34px;
+                        enabled: settings.frames > root.min-frame-lead;
+                        clicked => { settings.draft = settings.frames - 1; }
+                    }
+                    Text {
+                        width: 52px;
+                        text: settings.frames + " 帧";
+                        color: Theme.accent;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                    Button {
+                        text: "+";
+                        width: 34px;
+                        enabled: settings.frames < root.max-frame-lead;
+                        clicked => { settings.draft = settings.frames + 1; }
+                    }
+                }
+                VerticalLayout {
+                    Slider {
+                        accessible-label: "提前暂停帧数";
+                        minimum: root.min-frame-lead;
+                        maximum: root.max-frame-lead;
+                        step: 1;
+                        value <=> settings.draft;
+                    }
+                    HorizontalLayout {
+                        FieldLabel { text: root.min-frame-lead + " 帧 · 更快"; }
+                        Rectangle { horizontal-stretch: 1; }
+                        FieldLabel { text: "更稳 · " + root.max-frame-lead + " 帧"; }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 5px;
+                    Text {
+                        text: "以 F100 为目标，在 F" + (100 - settings.frames) + " 发送暂停指令，确认暂停后逐帧推进。";
+                        color: Theme.text;
+                        font-size: Theme.font-md;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "暂停响应宽限 " + root.pause-grace(settings.frames) + " 帧。提前量过小可能错过目标帧。";
+                        color: Theme.warn;
+                        font-size: Theme.font-md;
+                        wrap: word-wrap;
+                    }
+                }
+                Text {
+                    text: settings.error == "" ? "全局设置保存在程序目录的 config.json 中。" : settings.error;
+                    color: settings.error == "" ? Theme.text-dim : Theme.error;
+                    font-size: Theme.font-md;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: Theme.gap;
+                    Button {
+                        text: "恢复默认值";
+                        enabled: settings.frames != root.default-frame-lead;
+                        clicked => { settings.draft = root.default-frame-lead; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "取消";
+                        clicked => { root.settings-visible = false; }
+                    }
+                    Button {
+                        text: "保存";
+                        primary: true;
+                        clicked => {
+                            settings.error = root.save-frame-lead(settings.frames);
+                            if settings.error == "" {
+                                root.frame-lead = settings.frames;
+                                root.settings-visible = false;
+                            }
+                        }
                     }
                 }
             }

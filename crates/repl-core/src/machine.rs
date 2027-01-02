@@ -52,12 +52,39 @@ impl StepStats {
     }
 }
 
-/// 提前多少帧从"正常运行"切到"逐帧推进"。
-///
-/// 必须大于"尺子采样 + 分析 + 我们注入暂停"的往返延迟。1 倍速下一帧 33.3ms，
-/// WGC 采样约 16.7ms，加上分析和注入约 30–50ms ≈ 1–2 帧。取 8 帧（≈267ms）
-/// 留足余量：宁可多几步逐帧推进（每步约 60ms），也不能冲过目标帧。
+/// 默认提前 8 帧暂停，在 1 倍速下约为 267ms。
 pub const FRAME_LEAD: i64 = 8;
+
+/// 一次执行使用同一个提前量，暂停响应宽限也由它决定。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(transparent)]
+pub struct FrameLead(i64);
+
+impl FrameLead {
+    pub const MIN: i64 = 3;
+    pub const MAX: i64 = 30;
+
+    pub fn new(frames: i64) -> Self {
+        Self(frames.clamp(Self::MIN, Self::MAX))
+    }
+
+    pub fn frames(self) -> i64 {
+        self.0
+    }
+
+    /// 为逐帧推进预留至少 2 帧。调大提前量不会延长对无效暂停的等待。
+    pub fn pause_grace_frames(self) -> i64 {
+        const SAFETY_MARGIN: i64 = 2;
+        const MAX_GRACE: i64 = 6;
+        (self.0 - SAFETY_MARGIN).min(MAX_GRACE)
+    }
+}
+
+impl Default for FrameLead {
+    fn default() -> Self {
+        Self::new(FRAME_LEAD)
+    }
+}
 
 /// 等一条新分析帧的超时。
 pub const AWAIT_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -206,7 +233,7 @@ impl std::fmt::Display for AbortReason {
             Self::OvershotTarget { target, actual } => write!(
                 f,
                 "冲过了目标帧：想停在第 {target} 帧，实际到了第 {actual} 帧。\
-                 游戏没法倒带，只能重来。可以把脉冲间隔调小一点再试"
+                 游戏没法倒带，只能重来。如果暂停太晚，可在设置中调大提前暂停帧数"
             ),
             Self::FrameTimeout => write!(
                 f,
@@ -223,7 +250,7 @@ impl std::fmt::Display for AbortReason {
             ),
             Self::PauseIneffective => write!(
                 f,
-                "发了暂停键但游戏仍在推进。如果开着代理指挥或托管，请先关掉"
+                "发了暂停键但游戏仍在推进。请检查代理指挥或托管是否已关闭，提前暂停帧数过小时可恢复默认值"
             ),
             Self::PulseDidNotSettle { state } => write!(
                 f,
@@ -238,6 +265,7 @@ impl std::fmt::Display for AbortReason {
 /// 帧复刻状态机。
 pub struct Machine {
     copilot: Copilot,
+    frame_lead: FrameLead,
     phase: Phase,
     /// 当前已确认的绝对帧。
     cursor: i64,
@@ -273,12 +301,6 @@ pub struct Machine {
     abort: Option<AbortReason>,
 }
 
-/// 接近目标帧时，显式 Pause 发出后最多允许游戏继续推进的逻辑帧数。
-/// 6 帧约 200ms，覆盖 AFA 的 50ms ESC 时序、游戏输入处理和尺子分析延迟；
-/// FRAME_LEAD=8 仍保留至少 2 帧余量。重复分析同一 elapsed 不消耗这个窗口。
-const RUNTIME_PAUSE_MAX_ADVANCE_FRAMES: i64 = 6;
-const _: () = assert!(FRAME_LEAD - RUNTIME_PAUSE_MAX_ADVANCE_FRAMES >= 2);
-
 /// 脉冲中间态最多容忍的新样本数；按约 60Hz 分析相当于约 267ms。
 const PULSE_SETTLE_SAMPLE_LIMIT: u32 = 16;
 
@@ -299,6 +321,7 @@ impl Machine {
     pub fn new(copilot: Copilot) -> Self {
         Self {
             copilot,
+            frame_lead: FrameLead::default(),
             phase: Phase::Idle,
             cursor: 0,
             takeover_frame: 0,
@@ -318,6 +341,12 @@ impl Machine {
             step_stats: StepStats::default(),
             abort: None,
         }
+    }
+
+    /// 在接管前应用本次执行的全局设置，作业本身不携带提前量。
+    pub fn with_frame_lead(mut self, frame_lead: FrameLead) -> Self {
+        self.frame_lead = frame_lead;
+        self
     }
 
     /// 从用户确认过的动作前缀之后建立一台新状态机。
@@ -391,7 +420,7 @@ impl Machine {
                 view.elapsed
             );
         }
-        self.phase = if first - self.cursor > FRAME_LEAD {
+        self.phase = if first - self.cursor > self.frame_lead.frames() {
             Phase::Cruising
         } else {
             Phase::Stepping
@@ -674,7 +703,7 @@ impl Machine {
                         from,
                         advanced
                     );
-                    if advanced >= RUNTIME_PAUSE_MAX_ADVANCE_FRAMES {
+                    if advanced >= self.frame_lead.pause_grace_frames() {
                         self.fail(AbortReason::PauseIneffective);
                     } else {
                         self.pause_probe = Some((from, advanced as u32));
@@ -750,7 +779,7 @@ impl Machine {
         }
 
         // 还远：恢复运行，巡航过去。
-        if remaining > FRAME_LEAD {
+        if remaining > self.frame_lead.frames() {
             if self.paused {
                 self.phase = Phase::Cruising;
                 return Command::Resume;
@@ -934,6 +963,86 @@ mod tests {
     }
 
     #[test]
+    fn frame_lead_controls_pause_and_grace_at_both_boundaries() {
+        for (lead, grace) in [(3, 1), (4, 2), (5, 3), (7, 5), (8, 6), (9, 6), (30, 6)] {
+            let mut machine = machine().with_frame_lead(FrameLead::new(lead));
+            assert!(machine.take_over(&view(1, 0, true)));
+            assert_eq!(machine.next_command(), Command::Execute { index: 0 });
+            machine.completed(Completion::ActionExecuted);
+            assert_eq!(machine.next_command(), Command::Resume);
+            machine.completed(Completion::ResumeSent);
+
+            let pause_at = 60 - lead;
+            machine.observe(&view(2, pause_at - 1, false));
+            assert!(matches!(machine.next_command(), Command::AwaitFrame { .. }));
+            machine.observe(&view(3, pause_at, false));
+            assert_eq!(machine.next_command(), Command::Pause);
+            machine.completed(Completion::PauseSent);
+
+            // 同一帧的重复运行样本不消耗宽限。到达上限仍在运行才中止。
+            for frame_id in 4..=8 {
+                machine.observe(&view(frame_id, pause_at + grace - 1, false));
+                assert!(matches!(machine.next_command(), Command::AwaitFrame { .. }));
+            }
+            machine.observe(&view(9, pause_at + grace, false));
+            assert_eq!(
+                machine.next_command(),
+                Command::Abort(AbortReason::PauseIneffective)
+            );
+            assert!(machine.cursor() <= 58);
+        }
+    }
+
+    #[test]
+    fn pause_confirmed_at_grace_limit_steps_to_the_exact_target() {
+        let job = r#"{
+            "stage_name":"1-7", "frame_replicator":{},
+            "actions":[{"type":"Output","frame":100}]
+        }"#;
+        for (lead, pause_at, confirmed_at) in [(8, 92, 94), (5, 95, 98), (3, 97, 98)] {
+            let mut machine =
+                Machine::new(Copilot::parse(job).unwrap()).with_frame_lead(FrameLead::new(lead));
+            assert!(machine.take_over(&view(1, 0, true)));
+            assert_eq!(machine.phase(), Phase::Cruising);
+            assert_eq!(machine.next_command(), Command::Resume);
+            machine.completed(Completion::ResumeSent);
+            machine.observe(&view(2, pause_at, false));
+            assert_eq!(machine.next_command(), Command::Pause);
+            machine.completed(Completion::PauseSent);
+            confirm_runtime_pause(&mut machine, 3, confirmed_at);
+
+            let mut frame_id = 4;
+            for frame in confirmed_at + 1..=100 {
+                assert_eq!(machine.next_command(), Command::Pulse);
+                machine.completed(Completion::PulseSent);
+                confirm_pulse_without_running(&mut machine, &mut frame_id, frame);
+            }
+            assert_eq!(machine.next_command(), Command::Execute { index: 0 });
+            assert_eq!(machine.cursor(), 100);
+        }
+    }
+
+    #[test]
+    fn absolute_actions_at_a_nonzero_origin_keep_the_first_action_and_custom_lead() {
+        // 模拟模块已展开的 +0、+90 两个动作，只验证共用的绝对帧执行逻辑。
+        let job = r#"{
+            "stage_name":"1-7", "frame_replicator":{},
+            "actions":[{"type":"Output","frame":1280},{"type":"Output","frame":1370}]
+        }"#;
+        let mut machine =
+            Machine::new(Copilot::parse(job).unwrap()).with_frame_lead(FrameLead::new(5));
+        assert!(machine.take_over(&view(1, 1280, true)));
+        assert_eq!(machine.next_command(), Command::Execute { index: 0 });
+        machine.completed(Completion::ActionExecuted);
+        assert_eq!(machine.next_command(), Command::Resume);
+        machine.completed(Completion::ResumeSent);
+        machine.observe(&view(2, 1364, false));
+        assert!(matches!(machine.next_command(), Command::AwaitFrame { .. }));
+        machine.observe(&view(3, 1365, false));
+        assert_eq!(machine.next_command(), Command::Pause);
+    }
+
+    #[test]
     fn resume_waits_for_running_and_ignores_new_paused_backlog() {
         let mut m = machine_at_zero();
         m.completed(Completion::ActionExecuted); // 第 0 帧动作完成，下一目标为 60
@@ -1098,7 +1207,7 @@ mod tests {
         assert_eq!(m.next_command(), Command::Pause);
         m.completed(Completion::PauseSent);
 
-        for advanced in 1..=RUNTIME_PAUSE_MAX_ADVANCE_FRAMES {
+        for advanced in 1..=6 {
             m.observe(&view(10 + advanced as u64, 52 + advanced, false));
         }
         assert_eq!(m.cursor(), 58, "应在目标前保留 2 帧安全余量");

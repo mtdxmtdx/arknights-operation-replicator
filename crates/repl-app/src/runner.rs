@@ -45,6 +45,15 @@ pub enum RunMode {
 }
 
 impl RunMode {
+    fn create_machine(&self, copilot: Copilot, config: &Config) -> Machine {
+        let machine = match self {
+            Self::FromZero => Machine::new(copilot),
+            Self::Continue(plan) => Machine::with_continuation(copilot, plan),
+        };
+        // 运行方式只决定起点，所有来源的绝对帧动作共用本次启动时的提前量。
+        machine.with_frame_lead(config.frame_lead)
+    }
+
     pub fn assumed_action_count(&self) -> usize {
         match self {
             Self::FromZero => 0,
@@ -186,7 +195,7 @@ impl<'a> Runner<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         copilot: Copilot,
-        _config: &Config,
+        config: &Config,
         run_mode: RunMode,
         session: &'a mut Session,
         frames: &'a dyn FrameSource,
@@ -194,10 +203,12 @@ impl<'a> Runner<'a> {
         cancel: Arc<AtomicBool>,
         binder: BindingHandler<'a>,
     ) -> Self {
-        let machine = match &run_mode {
-            RunMode::FromZero => Machine::new(copilot),
-            RunMode::Continue(plan) => Machine::with_continuation(copilot, plan),
-        };
+        let machine = run_mode.create_machine(copilot, config);
+        log::info!(
+            "execution settings: frame_lead={} pause_grace_frames={}",
+            config.frame_lead.frames(),
+            config.frame_lead.pause_grace_frames()
+        );
         Self {
             machine,
             run_mode,
@@ -1200,6 +1211,25 @@ mod tests {
         assert_eq!(v.paused, Some(true));
         assert!(v.one_x);
         assert!(v.trustworthy);
+    }
+
+    #[test]
+    fn start_and_continue_use_the_same_saved_frame_lead() {
+        let config: Config = serde_json::from_str(r#"{"frame_lead": 30}"#).unwrap();
+        let job = Copilot::parse(include_str!("../../../examples/test1.json")).unwrap();
+        let plan = ContinuationPlan::build(&job, 11).unwrap();
+
+        for (mode, start, target) in [
+            (RunMode::FromZero, 0, 10),
+            (RunMode::Continue(plan), 11, 40),
+        ] {
+            let mut machine = mode.create_machine(job.clone(), &config);
+            let paused = to_view(&snapshot_json("1x_paused", start, 1, true));
+            assert!(machine.take_over(&paused));
+            assert_eq!(machine.target(), Some(target));
+            assert_eq!(machine.phase(), Phase::Stepping);
+            assert_eq!(machine.next_command(), Command::Pulse);
+        }
     }
 
     #[test]
