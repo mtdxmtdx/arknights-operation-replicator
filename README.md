@@ -2,7 +2,7 @@
 
 **Arknights Operation Replicator** 是面向《明日方舟》PC 客户端的帧级作业编辑与复刻工具。
 
-当前版本：**0.3.0**。
+当前版本：**0.3.1**。
 
 它使用 [ArknightsCostBarRuler](https://github.com/ZeroAd-06/ArknightsCostBarRuler) 提供的绝对逻辑帧
 作为唯一时间基准，并通过 [Arknights Frame Assistant](https://github.com/CloudTracey/arknights-frame-assistant) 完成暂停、恢复、逐帧、技能和撤退。
