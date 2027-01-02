@@ -30,8 +30,8 @@ use repl_app::{
     session::Session,
 };
 use repl_core::{
-    continuation::ContinuationPlan, copilot::ActionType, level::Buildable, Copilot,
-    DiagnosticSeverity, Direction, LevelPack, Point,
+    continuation::ContinuationPlan, copilot::ActionType, level::Buildable, machine::FrameLead,
+    Copilot, DiagnosticSeverity, Direction, LevelPack, Point,
 };
 use repl_frames::{FrameSource, RulerClient};
 use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
@@ -1406,25 +1406,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let cancel = Arc::clone(&cancel);
         ui.on_stop_run(move || cancel.store(true, Ordering::Relaxed));
     }
-    {
-        let ui_weak = ui.as_weak();
-        let config = Rc::clone(&config);
-        let log = Rc::clone(&log);
-        ui.on_open_settings(move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            let dir = config
-                .borrow()
-                .resolve_maa_resource_dir()
-                .map_or_else(|| "未找到".to_owned(), |p| p.display().to_string());
-            append_log(
-                &ui,
-                &log,
-                &format!(
-                    "MAA 资源目录：{dir}\n逐帧推进：AFA [Hotkeys]/33ms\n配置文件在可执行文件旁边的 config.json"
-                ),
-            );
-        });
-    }
+    bind_execution_settings(&ui, Rc::clone(&config), Config::save);
 
     // ——— 编辑页实时尺子帧 ———
     {
@@ -1557,6 +1539,29 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     ui.run()
+}
+
+fn bind_execution_settings(
+    ui: &MainWindow,
+    config: Rc<RefCell<Config>>,
+    save: impl Fn(&Config) -> std::io::Result<()> + 'static,
+) {
+    ui.set_min_frame_lead(FrameLead::MIN as i32);
+    ui.set_max_frame_lead(FrameLead::MAX as i32);
+    ui.set_default_frame_lead(FrameLead::default().frames() as i32);
+    ui.set_frame_lead(config.borrow().frame_lead.frames() as i32);
+    ui.on_pause_grace(|frames| FrameLead::new(i64::from(frames)).pause_grace_frames() as i32);
+    ui.on_save_frame_lead(move |frames| {
+        // 先保存副本。写入失败时保留原来的运行配置，面板仍可重试或取消。
+        let mut updated = config.borrow().clone();
+        updated.frame_lead = FrameLead::new(i64::from(frames));
+        if let Err(error) = save(&updated) {
+            log::warn!("could not save execution settings: {error}");
+            return format!("保存失败，请检查 config.json 的写入权限。{error}").into();
+        }
+        *config.borrow_mut() = updated;
+        SharedString::default()
+    });
 }
 
 fn scan_formation(job: &Copilot, config: &Config) -> anyhow::Result<FormationDraft> {
@@ -3004,6 +3009,87 @@ mod editor_callback_tests {
 
     fn events() -> Events {
         Rc::new(RefCell::new(Vec::new()))
+    }
+
+    #[test]
+    fn execution_settings_edit_a_draft_and_save_the_confirmed_value() {
+        let ui = test_ui();
+        ui.window().set_size(slint::LogicalSize::new(786.0, 521.0));
+        ui.set_editor_mode(false);
+        ui.set_can_start(true);
+        let config = Rc::new(RefCell::new(Config {
+            frame_lead: FrameLead::new(5),
+            ..Config::default()
+        }));
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let writes = Rc::clone(&saved);
+        bind_execution_settings(&ui, Rc::clone(&config), move |updated| {
+            writes.borrow_mut().push(updated.frame_lead.frames());
+            Ok(())
+        });
+        let click = |label| button(&ui, label).mock_single_click(PointerEventButton::Left);
+
+        ui.set_running(true);
+        assert_eq!(button(&ui, "设置").accessible_enabled(), Some(false));
+        ui.set_running(false);
+        click("设置");
+        assert!(has_label(&ui, "执行设置"));
+        assert_eq!(button(&ui, "开始复刻").accessible_enabled(), Some(false));
+        assert!(has_label(&ui, "5 帧"));
+        click("−");
+        click("−");
+        assert!(has_label(&ui, "3 帧"));
+        assert_eq!(button(&ui, "−").accessible_enabled(), Some(false));
+        click("取消");
+        assert!(!has_label(&ui, "执行设置"));
+        assert!(saved.borrow().is_empty());
+        assert_eq!(config.borrow().frame_lead.frames(), 5);
+
+        click("设置");
+        assert!(has_label(&ui, "5 帧"));
+        let slider = with_role(&ui, AccessibleRole::Slider).pop().unwrap();
+        slider.set_accessible_value("30");
+        assert!(has_label(&ui, "30 帧"));
+        assert_eq!(button(&ui, "+").accessible_enabled(), Some(false));
+        slider.set_accessible_value("4");
+        assert!(has_label(&ui, "4 帧"));
+        assert_eq!(ui.invoke_pause_grace(4), 2);
+        click("恢复默认值");
+        assert!(has_label(&ui, "8 帧"));
+        assert_eq!(ui.invoke_pause_grace(8), 6);
+        assert_eq!(button(&ui, "恢复默认值").accessible_enabled(), Some(false));
+        assert_eq!(config.borrow().frame_lead.frames(), 5);
+        click("保存");
+        assert_eq!(*saved.borrow(), [8]);
+        assert_eq!(config.borrow().frame_lead.frames(), 8);
+        assert_eq!(button(&ui, "开始复刻").accessible_enabled(), Some(true));
+        click("设置");
+        assert!(has_label(&ui, "8 帧"));
+    }
+
+    #[test]
+    fn execution_settings_failed_save_keeps_the_previous_config_and_allows_retry() {
+        let ui = test_ui();
+        ui.set_editor_mode(false);
+        let config = Rc::new(RefCell::new(Config::default()));
+        let fail = Cell::new(true);
+        bind_execution_settings(&ui, Rc::clone(&config), move |_| {
+            if fail.replace(false) {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        });
+
+        button(&ui, "设置").invoke_accessible_default_action();
+        button(&ui, "+").invoke_accessible_default_action();
+        button(&ui, "保存").invoke_accessible_default_action();
+        assert_eq!(config.borrow().frame_lead.frames(), 8);
+        assert_eq!(ui.get_frame_lead(), 8);
+        assert!(has_label(&ui, "9 帧"));
+        button(&ui, "保存").invoke_accessible_default_action();
+        assert_eq!(config.borrow().frame_lead.frames(), 9);
+        assert_eq!(ui.get_frame_lead(), 9);
+        assert!(!has_label(&ui, "执行设置"));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //!
 //! 两个文件都放在可执行文件所在目录（便携式，跟尺子的做法一致）：
 //!
-//! - `config.json` —— MAA 资源目录、旧脉冲兼容字段、免责声明是否已确认
+//! - `config.json` —— MAA 资源目录、执行设置、免责声明是否已确认等全局配置
 //! - `bindings.json` —— 编队绑定档案，按干员头像的感知哈希索引
 
 use std::{
@@ -16,6 +16,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use repl_core::machine::FrameLead;
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG_FILE: &str = "config.json";
@@ -32,6 +33,17 @@ pub struct Config {
     pub ruler_ws_url: String,
     /// 游戏内 UI 缩放。为 `None` 时从注册表读取。
     pub ui_scaler_override: Option<f64>,
+    /// 全部作业共用的提前暂停帧数。
+    #[serde(deserialize_with = "deserialize_frame_lead")]
+    pub frame_lead: FrameLead,
+}
+
+// 手改配置时把整数限制在可选范围内，类型错误只回退这一项。
+fn deserialize_frame_lead<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<FrameLead, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_i64().map(FrameLead::new).unwrap_or_default())
 }
 
 impl Default for Config {
@@ -41,14 +53,18 @@ impl Default for Config {
             disclaimer_accepted: false,
             ruler_ws_url: repl_frames::DEFAULT_WS_URL.to_owned(),
             ui_scaler_override: None,
+            frame_lead: FrameLead::default(),
         }
     }
 }
 
 impl Config {
     pub fn load() -> Self {
-        let path = config_path(CONFIG_FILE);
-        match std::fs::read_to_string(&path) {
+        Self::load_from(&config_path(CONFIG_FILE))
+    }
+
+    fn load_from(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(cfg) => {
                     log::info!("loaded config from {}", path.display());
@@ -68,9 +84,12 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = config_path(CONFIG_FILE);
+        self.save_to(&config_path(CONFIG_FILE))
+    }
+
+    fn save_to(&self, path: &Path) -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(self)?;
-        atomic_write(&path, text.as_bytes())
+        atomic_write(path, text.as_bytes())
     }
 
     /// 解析出 MAA 资源目录：优先用配置里的，否则自动定位。
@@ -400,6 +419,7 @@ mod tests {
         let c = Config::default();
         assert!(!c.disclaimer_accepted, "免责声明默认必须是未确认");
         assert!(c.ruler_ws_url.contains("2606"));
+        assert_eq!(c.frame_lead.frames(), 8);
     }
 
     #[test]
@@ -423,6 +443,36 @@ mod tests {
         let back: Config = serde_json::from_str(r#"{"initial_gap_ms": 25}"#).unwrap();
         assert!(!back.disclaimer_accepted);
         assert!(back.ruler_ws_url.contains("2606"));
+        assert_eq!(back.frame_lead.frames(), 8);
+    }
+
+    #[test]
+    fn frame_lead_is_bounded_without_discarding_other_settings() {
+        for (value, expected) in [("-5", 3), ("31", 30), ("null", 8), ("4.5", 8), ("\"x\"", 8)] {
+            let text = format!(r#"{{"frame_lead":{value},"disclaimer_accepted":true}}"#);
+            let config: Config = serde_json::from_str(&text).unwrap();
+            assert_eq!(config.frame_lead.frames(), expected);
+            assert!(config.disclaimer_accepted);
+        }
+    }
+
+    #[test]
+    fn frame_lead_survives_atomic_save_and_reload() {
+        let root = unique_temp_dir("frame-lead");
+        let path = root.join(CONFIG_FILE);
+        let mut config = Config {
+            maa_resource_dir: "D:/maa/resource".into(),
+            disclaimer_accepted: true,
+            ..Config::default()
+        };
+        config.save_to(&path).unwrap();
+        config.frame_lead = FrameLead::new(5);
+        config.save_to(&path).unwrap();
+        let restored = Config::load_from(&path);
+        assert_eq!(restored.frame_lead.frames(), 5);
+        assert!(restored.disclaimer_accepted);
+        assert_eq!(restored.maa_resource_dir, config.maa_resource_dir);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
