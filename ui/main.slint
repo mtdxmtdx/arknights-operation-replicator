@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Arknights Operation Replicator contributors
 
 import { Button, ComboBox, ScrollView, LineEdit, Slider } from "std-widgets.slint";
+import { Modules, OperationPanel } from "operation.slint";
+export { Modules, ModuleItem, ModuleCell } from "operation.slint";
 import { Theme, Dot, Field, SectionTitle, FieldLabel } from "theme.slint";
 
 /// 时间轴上的一行动作。
@@ -593,6 +595,7 @@ export component MainWindow inherits Window {
 
     // 编队绑定面板
     in property <bool> binding-visible;
+    in property <int> binding-token;
     in property <string> binding-title: "编队匹配";
     in property <string> binding-detail: "";
     in property <bool> binding-allow-partial;
@@ -689,15 +692,21 @@ export component MainWindow inherits Window {
                         spacing: 4px;
                         TabButton {
                             text: "作业编辑";
-                            active: root.editor-mode;
+                            active: root.editor-mode && !Modules.visible;
                             enabled: root.execution-idle;
                             clicked => { root.switch-mode(true); }
                         }
                         TabButton {
                             text: "复刻执行";
-                            active: !root.editor-mode;
+                            active: !root.editor-mode && !Modules.visible;
                             enabled: root.execution-idle;
                             clicked => { root.switch-mode(false); }
+                        }
+                        TabButton {
+                            text: "操作模块";
+                            active: Modules.visible;
+                            enabled: root.execution-idle && !root.formation-scanning;
+                            clicked=>{Modules.command("page","run");}
                         }
                     }
                 }
@@ -714,7 +723,12 @@ export component MainWindow inherits Window {
         HRule { }
 
         // ═══════════════ 作业编辑模式 ═══════════════
-        if root.editor-mode: VerticalLayout {
+        if Modules.visible: OperationPanel {
+            running:root.running;
+            status:root.status-line;
+            live:root.ruler-connected ? "F" + (root.editor-mode ? root.editor-ruler-frame : root.cursor-frame) : "断开";
+        }
+        if root.editor-mode && !Modules.visible: VerticalLayout {
             // ——— 文件工具栏 ———
             Rectangle {
                 height: 48px;
@@ -739,6 +753,8 @@ export component MainWindow inherits Window {
                     Rectangle { width: 7px; }
                     // AFC（Arknights Frame Counter）打轴器的 Markdown 轴文件。
                     Button { text: "导入轴"; clicked => { root.editor-import-axis(); } }
+                    Button {text:"模块";clicked=>{Modules.command("page","edit");}}
+                    Button {text: Modules.multi ? "完成多选" : "多选";clicked=>{Modules.command("multi","");}}
                     Button { text: "导出轴"; clicked => { root.editor-export-axis(); } }
                     Text {
                         horizontal-stretch: 1;
@@ -1053,15 +1069,22 @@ export component MainWindow inherits Window {
                                             vertical-alignment: center;
                                         }
                                         // 标尺：点击 / 拖动移动光标，滚轮直接横向滚动。
-                                        TouchArea {
+                                        selection-touch := TouchArea {
+                                            property <length> start-x;
                                             mouse-cursor: ew-resize;
                                             pointer-event(event) => {
                                                 if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                                                    timeline.scrub(self.mouse-x);
+                                                    self.start-x = self.mouse-x;
+                                                    if !Modules.multi { timeline.scrub(self.mouse-x); }
+                                                }
+                                                if Modules.multi && event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                                                    let first = max(0, root.editor-view-start + round(self.start-x / TimelineMetrics.px-per-frame));
+                                                    let last = max(0, root.editor-view-start + round(self.mouse-x / TimelineMetrics.px-per-frame));
+                                                    Modules.command("box", "" + first + "," + last);
                                                 }
                                             }
                                             moved => {
-                                                if self.pressed {
+                                                if self.pressed && !Modules.multi {
                                                     timeline.scrub(self.mouse-x);
                                                 }
                                             }
@@ -1073,6 +1096,13 @@ export component MainWindow inherits Window {
                                                 timeline.scroll-by-pixels(event.delta-x != 0px && !event.modifiers.shift ? event.delta-x : event.delta-y);
                                                 accept
                                             }
+                                        }
+                                        if Modules.multi && selection-touch.pressed: Rectangle {
+                                            x: min(selection-touch.start-x, selection-touch.mouse-x);
+                                            width: abs(selection-touch.mouse-x - selection-touch.start-x);
+                                            background: Theme.accent-soft;
+                                            border-color: Theme.accent;
+                                            border-width: 1px;
                                         }
                                         // 光标帧号标签。
                                         if root.editor-cursor-frame >= root.editor-view-start: Rectangle {
@@ -1102,7 +1132,7 @@ export component MainWindow inherits Window {
                                     for entry in root.editor-actions: EditorTimelineRow {
                                         entry: entry;
                                         view-start: root.editor-view-start;
-                                        selected(id) => { root.editor-select(id); }
+                                        selected(id) => { if Modules.multi { Modules.command("toggle",""+id); } else { root.editor-select(id); } }
                                         scrub(x) => { timeline.scrub(x); }
                                         hscroll(delta) => { timeline.scroll-by-pixels(delta); }
                                         zoom(delta, x) => { timeline.zoom-at(delta, x); }
@@ -1594,7 +1624,7 @@ export component MainWindow inherits Window {
         }
 
         // ═══════════════ 复刻执行模式 ═══════════════
-        if !root.editor-mode: VerticalLayout {
+        if !root.editor-mode && !Modules.visible: VerticalLayout {
             // ——— 顶部状态条 ———
             Rectangle {
                 vertical-stretch: 0;

@@ -282,7 +282,7 @@ pub fn perceptual_hash(bgra: &[u8], width: u32, height: u32) -> u64 {
 }
 
 /// 配置文件所在目录：可执行文件旁边；取不到就用当前工作目录。
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
@@ -294,7 +294,7 @@ fn config_path(file: &str) -> PathBuf {
 }
 
 /// 同目录临时文件 + write-through 原子替换，避免异常退出留下半份 JSON。
-pub(crate) fn atomic_write(target: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub fn atomic_write(target: &Path, contents: &[u8]) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let file_name = target

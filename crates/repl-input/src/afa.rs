@@ -180,7 +180,19 @@ impl AfaController {
 
     /// 委托一次 AFA 热键；调用方负责在此之前确认游戏窗口位于前台。
     pub fn dispatch(&self, action: AfaAction) -> Result<(), AfaError> {
+        self.dispatch_checked(action, || true)
+    }
+
+    /// 校验进程及配置可能阻塞。真正发键前再检查取消、窗口和焦点。
+    pub fn dispatch_checked(
+        &self,
+        action: AfaAction,
+        allowed: impl FnOnce() -> bool,
+    ) -> Result<(), AfaError> {
         self.revalidate()?;
+        if !allowed() {
+            return Err(AfaError::Cancelled);
+        }
         match self.bindings.get(action) {
             AfaHotkey::Keyboard(key) => key_tap(key, DEFAULT_TAP_HOLD).map_err(AfaError::Input),
             AfaHotkey::XButton(button) => {
@@ -219,6 +231,8 @@ struct FileFingerprint {
 
 #[derive(Debug, Error)]
 pub enum AfaError {
+    #[error("已取消、窗口变化或失去游戏焦点，未发出按键")]
+    Cancelled,
     #[error("找不到 APPDATA，无法定位 AFA Settings.ini")]
     NoAppData,
     #[error("读取 AFA 配置失败 {path}: {source}")]

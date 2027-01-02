@@ -36,8 +36,45 @@ pub enum FrameError {
     Ruler { code: String, message: String },
 }
 
+/// 本地单调代次。即使 UI 两次轮询之间断线重连或短暂恢复，也能作废旧请求。
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
+pub struct Epoch {
+    pub connection: u64,
+    pub battle: u64,
+    pub pause: u64,
+}
+impl Epoch {
+    pub fn observe(&mut self, old: Option<&Snapshot>, now: &Snapshot) {
+        let changed = old.is_some_and(|last| last.total_elapsed_frames != now.total_elapsed_frames);
+        let reset = old.is_some_and(|last| {
+            (now.frame_reading_is_trustworthy()
+                && last.frame_reading_is_trustworthy()
+                && now.total_elapsed_frames < last.total_elapsed_frames)
+                || matches!((last.frame_id,now.frame_id),(Some(a),Some(b)) if b<a)
+        });
+        if reset
+            || !now
+                .battle_state
+                .as_ref()
+                .is_some_and(crate::BattleState::is_in_battle)
+        {
+            self.battle = self.battle.wrapping_add(1);
+        }
+        if changed
+            || reset
+            || now.frame_id.is_none()
+            || !now.frame_reading_is_trustworthy()
+            || now.battle_state != Some(crate::BattleState::OneXPaused)
+        {
+            self.pause = self.pause.wrapping_add(1);
+        }
+    }
+}
 /// 绝对逻辑帧的来源。
 pub trait FrameSource: Send + Sync {
+    fn epoch(&self) -> Epoch {
+        Epoch::default()
+    }
     fn status(&self) -> ConnectionStatus;
 
     /// 当前已知的最新快照。不阻塞；连接刚建立时可能是 `None`。

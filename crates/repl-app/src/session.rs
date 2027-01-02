@@ -24,6 +24,7 @@ use crate::config::{Binding, Config};
 
 /// 一次复刻会话持有的全部运行期资源。
 pub struct Session {
+    pub input_guard: Option<Box<dyn Fn() -> bool>>,
     pub window: GameWindow,
     capturer: WindowCapturer,
     pub geometry: ClientGeometry,
@@ -94,6 +95,7 @@ impl Session {
         );
 
         Ok(Self {
+            input_guard: None,
             window,
             capturer,
             geometry,
@@ -268,7 +270,7 @@ impl Session {
     pub fn pause_battle(&self) -> Result<()> {
         self.ensure_foreground()?;
         self.afa
-            .dispatch(AfaAction::PressPause)
+            .dispatch_checked(AfaAction::PressPause, || self.allowed())
             .context("AFA 普通暂停热键失败")
     }
 
@@ -276,7 +278,7 @@ impl Session {
     pub fn resume_battle(&self) -> Result<()> {
         self.ensure_foreground()?;
         self.afa
-            .dispatch(AfaAction::ReleasePause)
+            .dispatch_checked(AfaAction::ReleasePause, || self.allowed())
             .context("AFA 普通恢复热键失败")
     }
 
@@ -284,12 +286,16 @@ impl Session {
     pub fn pulse(&self) -> Result<()> {
         self.ensure_foreground()?;
         self.afa
-            .dispatch(AfaAction::StepOneX)
+            .dispatch_checked(AfaAction::StepOneX, || self.allowed())
             .context("AFA 逐帧热键失败")
     }
 
+    fn allowed(&self) -> bool {
+        self.input_guard.as_ref().is_none_or(|guard| guard()) && self.window.is_foreground()
+    }
+
     fn ensure_foreground(&self) -> Result<()> {
-        if self.window.is_foreground() {
+        if self.allowed() {
             Ok(())
         } else {
             Err(anyhow!(
@@ -366,9 +372,11 @@ impl Session {
             }
         );
 
+        self.ensure_foreground()?;
         self.swipe(&gesture.drag.points)?;
         precise_sleep(Duration::from_millis(gesture::AFTER_DROP_MS));
         if let Some(direction) = &gesture.direction {
+            self.ensure_foreground()?;
             self.swipe(&direction.points)?;
             precise_sleep(Duration::from_millis(gesture::AFTER_DIRECTION_MS));
         }
@@ -384,10 +392,12 @@ impl Session {
     {
         let target = self.resolve_target(action)?;
         let screen = self.geometry.client_to_screen(target);
+        before_input()?;
+        self.ensure_foreground()?;
         mouse::set_cursor_pos(screen).context("把技能目标交给 AFA 失败")?;
         before_input().context("技能输入前的尺子复核失败")?;
         self.afa
-            .dispatch(AfaAction::PauseSkill)
+            .dispatch_checked(AfaAction::PauseSkill, || self.allowed())
             .context("AFA 暂停技能热键失败")?;
         log::info!("skill on {} at {target}", action.name);
         Ok(())
@@ -400,10 +410,12 @@ impl Session {
     {
         let target = self.resolve_target(action)?;
         let screen = self.geometry.client_to_screen(target);
+        before_input()?;
+        self.ensure_foreground()?;
         mouse::set_cursor_pos(screen).context("把撤退目标交给 AFA 失败")?;
         before_input().context("撤退输入前的尺子复核失败")?;
         self.afa
-            .dispatch(AfaAction::PauseRetreat)
+            .dispatch_checked(AfaAction::PauseRetreat, || self.allowed())
             .context("AFA 暂停撤退热键失败")?;
         if let Some(loc) = self.battlefield.remove(&action.name) {
             log::info!("retreat {} from {loc}", action.name);

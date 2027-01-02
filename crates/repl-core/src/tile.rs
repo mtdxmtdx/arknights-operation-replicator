@@ -536,6 +536,31 @@ mod tests {
     }
 
     #[test]
+    fn module_hit_test_rejects_borders_and_respects_terrain_and_letterboxing() {
+        use crate::{operation_module::hit_test, Viewport};
+        let level = map();
+        let projection = TileProjection::compute(&level, (0., 0.));
+        for (width, height) in [
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (2500, 1200),
+            (1024, 768),
+        ] {
+            let viewport = Viewport::new(width, height, 1.);
+            for location in [Point::new(2, 1), Point::new(0, 0)] {
+                let center = projection.normal_pos(location).unwrap();
+                let hit = hit_test(&level, &viewport, viewport.field_to_client(center)).unwrap();
+                assert_eq!(hit.location, location);
+                assert!(
+                    hit_test(&level, &viewport, viewport.field_to_client(hit.outline[0])).is_err()
+                );
+            }
+            assert!(hit_test(&level, &viewport, Point::ZERO).is_err());
+        }
+    }
+
+    #[test]
     fn small_map_is_single_stage() {
         let level = map();
         let proj = TileProjection::compute(&level, (0.0, 0.0));

@@ -37,6 +37,8 @@ use repl_frames::{FrameSource, RulerClient};
 use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 slint::include_modules!();
+mod module_controller;
+mod module_keys;
 
 /// 用户在绑定面板里填的"卡片序号 → 干员名"。
 type BindingChoices = Vec<(usize, String)>;
@@ -73,8 +75,9 @@ type FormationScanMessage = (u64, Vec<String>, Result<FormationDraft, String>);
 
 /// 绑定面板与工作线程之间的握手：UI 线程在用户点"确认"时填入选择，
 /// 工作线程轮询取走。卡片数据走 `Progress::NeedsBinding` 事件，不经过这里。
+#[derive(Default)]
 struct BindingBridge {
-    response: Mutex<Option<BindingResponse>>,
+    response: Mutex<(i32, Option<BindingResponse>)>,
 }
 
 enum BindingResponse {
@@ -83,23 +86,36 @@ enum BindingResponse {
 }
 
 impl BindingBridge {
-    fn reset(&self) {
-        *self.response.lock().unwrap() = None;
+    fn reset(&self) -> i32 {
+        let mut state = self.response.lock().unwrap();
+        state.0 = state.0.wrapping_add(1);
+        state.1 = None;
+        state.0
     }
 
-    fn submit(&self, response: BindingResponse) {
-        *self.response.lock().unwrap() = Some(response);
+    fn submit(&self, token: i32, response: BindingResponse) -> bool {
+        let mut state = self.response.lock().unwrap();
+        if token != state.0 || state.1.is_some() {
+            return false;
+        }
+        state.1 = Some(response);
+        true
     }
 
     fn take(&self) -> Option<BindingResponse> {
-        self.response.lock().unwrap().take()
+        let mut state = self.response.lock().unwrap();
+        let response = state.1.take()?;
+        state.0 = state.0.wrapping_add(1);
+        Some(response)
     }
 }
 
 /// 用户点“确认绑定”：只把选择交给工作线程并显示“正在保存”。面板必须保持打开，
 /// 等工作线程校验并原子保存成功后再由它关闭；否则保存失败时用户已经看不到面板。
 fn submit_binding_confirmation(ui: &MainWindow, bridge: &BindingBridge, choices: BindingChoices) {
-    bridge.submit(BindingResponse::Confirm(choices));
+    if !bridge.submit(ui.get_binding_token(), BindingResponse::Confirm(choices)) {
+        return;
+    }
     ui.set_binding_submitting(true);
     ui.set_status_line("正在校验并保存绑定，请勿关闭程序…".into());
 }
@@ -120,7 +136,7 @@ fn drain_current_generation<A, B>(rx: &mpsc::Receiver<(u64, A, B)>, current: u64
 fn formation_for_mode<T>(run_mode: &RunMode, pending: Option<T>) -> Option<T> {
     match run_mode {
         RunMode::FromZero => pending,
-        RunMode::Continue(_) => None,
+        RunMode::Continue(_) | RunMode::Module(_) => None,
     }
 }
 
@@ -218,7 +234,8 @@ fn main() -> Result<(), slint::PlatformError> {
         "— 忽略此槽位 —",
     )])));
 
-    let ruler = Arc::new(RulerClient::connect(config.borrow().ruler_ws_url.clone()));
+    let ruler: Arc<dyn FrameSource> =
+        Arc::new(RulerClient::connect(config.borrow().ruler_ws_url.clone()));
     let copilot: Rc<RefCell<Option<Copilot>>> = Rc::new(RefCell::new(None));
     let pending_continuation: Rc<RefCell<Option<ContinuationPlan>>> = Rc::new(RefCell::new(None));
     let formation_draft: Rc<RefCell<Option<FormationDraft>>> = Rc::new(RefCell::new(None));
@@ -286,6 +303,11 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_switch_mode(move |editor_mode| {
             let Some(ui) = ui_weak.upgrade() else { return };
             if ui.get_running() {
+                return;
+            }
+            ui.global::<Modules>()
+                .invoke_command("leave".into(), "".into());
+            if ui.global::<Modules>().get_visible() {
                 return;
             }
             ui.set_editor_mode(editor_mode);
@@ -407,6 +429,8 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_editor_new(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             *editor.borrow_mut() = EditorState::default();
+            ui.global::<Modules>()
+                .invoke_command("clear-selection".into(), "".into());
             ui.set_editor_notice("".into());
             refresh_editor(&ui, &editor.borrow(), &copilot);
             refresh_editor_map(&ui, level_pack.borrow().as_ref(), &editor.borrow());
@@ -475,6 +499,8 @@ fn main() -> Result<(), slint::PlatformError> {
             match opened {
                 Ok(state) => {
                     *editor.borrow_mut() = state;
+                    ui.global::<Modules>()
+                        .invoke_command("clear-selection".into(), "".into());
                     ui.set_editor_notice("".into());
                     refresh_editor(&ui, &editor.borrow(), &copilot);
                     refresh_editor_map(&ui, level_pack.borrow().as_ref(), &editor.borrow());
@@ -536,6 +562,8 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             let notice = axis_import_notice(&path, &imported);
             *editor.borrow_mut() = EditorState::from_imported(imported.document);
+            ui.global::<Modules>()
+                .invoke_command("clear-selection".into(), "".into());
             refresh_editor(&ui, &editor.borrow(), &copilot);
             refresh_editor_map(&ui, level_pack.borrow().as_ref(), &editor.borrow());
             ui.set_editor_notice(notice.into());
@@ -884,7 +912,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let tx = formation_tx.clone();
         ui.on_scan_formation(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            if ui.get_running() || ui.get_editor_mode() {
+            if ui.get_running() || ui.get_editor_mode() || ui.global::<Modules>().get_visible() {
                 ui.set_status_line("请在复刻执行模式、未运行时扫描编队".into());
                 return;
             }
@@ -1030,9 +1058,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // ——— 绑定桥 ———
-    let bridge = Arc::new(BindingBridge {
-        response: Mutex::new(None),
-    });
+    let bridge = Arc::new(BindingBridge::default());
     let pending_choices: Rc<RefCell<BindingChoices>> = Rc::new(RefCell::new(Vec::new()));
     // 本次绑定要求的干员名单（来自 NeedsBinding 事件），用来实时计算"还没绑定"。
     let binding_opers: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1092,10 +1118,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let bridge = Arc::clone(&bridge);
         let pending = Rc::clone(&pending_choices);
         ui.on_binding_confirm(move || {
-            if let Some(ui) = ui_weak.upgrade() {
+            if let Some(ui) = ui_weak
+                .upgrade()
+                .filter(|ui| ui.get_binding_visible() && !ui.get_binding_submitting())
+            {
                 submit_binding_confirmation(&ui, &bridge, pending.borrow().clone());
-            } else {
-                bridge.submit(BindingResponse::Confirm(pending.borrow().clone()));
             }
         });
     }
@@ -1103,8 +1130,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         let bridge = Arc::clone(&bridge);
         ui.on_binding_cancel(move || {
-            bridge.submit(BindingResponse::Cancel);
-            if let Some(ui) = ui_weak.upgrade() {
+            if let Some(ui) = ui_weak.upgrade().filter(|ui| ui.get_binding_visible()) {
+                if !bridge.submit(ui.get_binding_token(), BindingResponse::Cancel) {
+                    return;
+                }
                 ui.set_binding_visible(false);
                 ui.set_binding_submitting(false);
             }
@@ -1126,7 +1155,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
         ui.on_start_run(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            if ui.get_editor_mode() {
+            if ui.get_editor_mode() || ui.get_running() || ui.global::<Modules>().get_visible() {
                 ui.set_status_line("编辑模式严格禁止输入；请先切到「复刻执行」".into());
                 return;
             }
@@ -1205,7 +1234,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let log = Rc::clone(&log);
         ui.on_request_continue(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            if ui.get_editor_mode() || ui.get_running() {
+            if ui.get_editor_mode() || ui.get_running() || ui.global::<Modules>().get_visible() {
                 return;
             }
             let Some(job) = copilot.borrow().clone() else {
@@ -1318,6 +1347,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let pending = Rc::clone(&pending_continuation);
         ui.on_confirm_continue(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
+            if ui.get_running() || ui.get_editor_mode() || ui.global::<Modules>().get_visible() {
+                return;
+            }
             let Some(plan) = pending.borrow().clone() else {
                 ui.set_continue_visible(false);
                 return;
@@ -1407,6 +1439,21 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_stop_run(move || cancel.store(true, Ordering::Relaxed));
     }
     bind_execution_settings(&ui, Rc::clone(&config), Config::save);
+    let _module_timer = module_controller::bind(
+        &ui,
+        module_controller::Services {
+            editor: editor.clone(),
+            copilot: copilot.clone(),
+            pack: level_pack.clone(),
+            ruler: ruler.clone(),
+            config: config.clone(),
+            cancel: cancel.clone(),
+            bridge: bridge.clone(),
+            log: log.clone(),
+            pending_choices: pending_choices.clone(),
+            binding_opers: binding_opers.clone(),
+        },
+    );
 
     // ——— 编辑页实时尺子帧 ———
     {
@@ -1538,6 +1585,30 @@ fn main() -> Result<(), slint::PlatformError> {
         std::mem::forget(timer);
     }
 
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if let Some(ui) = weak.upgrade() {
+            if ui.get_running() {
+                cancel.store(true, Ordering::Release);
+                ui.global::<Modules>()
+                    .set_notice("正在停止，清理完成后可关闭".into());
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            if ui.global::<Modules>().get_dirty() {
+                let m = ui.global::<Modules>();
+                if !m.get_visible() || !m.get_editing() {
+                    m.invoke_command("page".into(), "edit".into());
+                }
+                m.set_notice("有未保存的模块，请保存或放弃草稿后再退出。".into());
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            if ui.global::<Modules>().get_visible() {
+                ui.global::<Modules>()
+                    .invoke_command("leave".into(), "".into());
+            }
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
     ui.run()
 }
 
@@ -1739,13 +1810,16 @@ fn launch_run(
     config: Config,
     run_mode: RunMode,
     pending_formation: Option<PendingFormationScan>,
-    ruler: Arc<RulerClient>,
+    ruler: Arc<dyn FrameSource>,
     cancel: Arc<AtomicBool>,
     bridge: Arc<BindingBridge>,
     log: Rc<RefCell<String>>,
     pending_choices: Rc<RefCell<BindingChoices>>,
     binding_opers: Rc<RefCell<Vec<String>>>,
 ) {
+    if ui.get_running() {
+        return;
+    }
     let pending_formation = formation_for_mode(&run_mode, pending_formation);
     let ui_window = UiWindowControl::from_ui(ui);
     if ui_window.is_none() {
@@ -1757,6 +1831,10 @@ fn launch_run(
     }
     let label = match &run_mode {
         RunMode::FromZero => "开始复刻".to_owned(),
+        RunMode::Module(start) => format!(
+            "模块执行 #{} · 锁定 F{} · 不计入 M9",
+            start.id, start.pause.frame
+        ),
         RunMode::Continue(plan) => format!(
             "承担风险继续：冻结截止帧 {}，用户确认完成 {} 个动作",
             plan.cutoff_frame,
@@ -1772,7 +1850,7 @@ fn launch_run(
     let (tx, rx) = mpsc::channel::<Progress>();
     let worker_cancel = Arc::clone(&cancel);
     let worker_bridge = Arc::clone(&bridge);
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("replicator-run".into())
         .spawn(move || {
             if let Err(e) = run_once(
@@ -1780,7 +1858,7 @@ fn launch_run(
                 config,
                 run_mode,
                 pending_formation,
-                &*ruler,
+                ruler,
                 tx.clone(),
                 worker_cancel,
                 worker_bridge,
@@ -1789,9 +1867,12 @@ fn launch_run(
                 log::error!("replication run failed: {e:#}");
                 let _ = tx.send(Progress::Failed(e.to_string()));
             }
-        })
-        .expect("failed to spawn run thread");
-
+        });
+    if let Err(error) = worker {
+        ui.set_running(false);
+        ui.set_status_line(format!("无法启动执行线程，未发送输入。{error}").into());
+        return;
+    }
     pump_progress(ui_weak, rx, log, pending_choices, binding_opers);
 }
 
@@ -1802,16 +1883,43 @@ fn run_once(
     config: Config,
     run_mode: RunMode,
     pending_formation: Option<PendingFormationScan>,
-    frames: &dyn FrameSource,
+    ruler: Arc<dyn FrameSource>,
     events: mpsc::Sender<Progress>,
     cancel: Arc<AtomicBool>,
     bridge: Arc<BindingBridge>,
     ui_window: Option<UiWindowControl>,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(!cancel.load(Ordering::Acquire), "用户已停止准备");
+    let frames: &dyn FrameSource = &*ruler;
+    let module = match &run_mode {
+        RunMode::Module(start) => Some(start.clone()),
+        _ => None,
+    };
+    if let Some(start) = &module {
+        start.pause.check(frames)?;
+    }
     let mut session = Session::open(&config, &job.stage_name)?;
-    let mut store = BindingStore::load();
+    let guard_ruler = ruler.clone();
+    let guard_cancel = cancel.clone();
+    let guard_module = module.clone();
+    session.input_guard = Some(Box::new(move || {
+        !guard_cancel.load(Ordering::Acquire)
+            && guard_module
+                .as_ref()
+                .is_none_or(|start| start.valid(&*guard_ruler))
+    }));
+    let mut store = if module.is_some() && job.deploy_target_names().is_empty() {
+        BindingStore::default()
+    } else {
+        BindingStore::load()
+    };
     let startup_wanted = match &run_mode {
         RunMode::FromZero => job.oper_names(),
+        RunMode::Module(_) => job
+            .deploy_target_names()
+            .into_iter()
+            .filter(|name| !job.meta.deferred_targets.contains(name))
+            .collect(),
         RunMode::Continue(plan) => {
             session.seed_battlefield(plan.battlefield.clone());
             for name in &plan.archived_binding_names {
@@ -1855,13 +1963,25 @@ fn run_once(
               request: BindingRequest,
               cancel_flag: &AtomicBool|
               -> anyhow::Result<()> {
+            anyhow::ensure!(!cancel_flag.load(Ordering::Acquire), "绑定已取消");
             match request {
                 BindingRequest::Startup { mode } => {
                     if startup_wanted.is_empty() {
                         log::info!("no startup deployment bindings are required for this run");
                         return Ok(());
                     }
+                    // 中途接管只绑定本次实际部署的目标，不能把当前卡片顺序当开局编队。
+                    if module.is_some()
+                        && startup_wanted
+                            .iter()
+                            .all(|name| session.bound_names().contains(name))
+                    {
+                        return Ok(());
+                    }
                     let cards = session.scan_deployment()?;
+                    if module.is_some() && cards.is_empty() {
+                        return Ok(());
+                    }
                     if cards.is_empty() {
                         anyhow::bail!("识别不到部署栏，确认游戏停在战斗界面");
                     }
@@ -1872,10 +1992,14 @@ fn run_once(
                         })
                         .collect::<Vec<_>>();
                     let key = fingerprint(&hashes);
-                    let mut profile = store.get(&key).cloned().unwrap_or(BindingProfile {
-                        stage_name: stage.clone(),
-                        bindings: Vec::new(),
-                    });
+                    let mut profile = store
+                        .get(&key)
+                        .filter(|_| module.is_none())
+                        .cloned()
+                        .unwrap_or(BindingProfile {
+                            stage_name: stage.clone(),
+                            bindings: Vec::new(),
+                        });
                     profile.stage_name = stage.clone();
                     let mut assignments = Vec::new();
                     let mut already_bound = session.bound_names();
@@ -1954,8 +2078,10 @@ fn run_once(
                         missing.len(),
                         visible_unrecognized.len(),
                     ) {
-                        store.put(key, profile);
-                        store.save()?;
+                        if module.is_none() {
+                            store.put(key, profile);
+                            store.save()?;
+                        }
                         if mode == BindingMode::AutomaticOnly && !visible_unrecognized.is_empty() {
                             log::info!(
                                 "startup is running; deferred {} visible unrecognized cards and {} job names",
@@ -1971,14 +2097,15 @@ fn run_once(
                         return Ok(());
                     }
 
-                    bridge.reset();
+                    let token = bridge.reset();
                     let _ = events_for_binder.send(Progress::NeedsBinding {
+                        token,
                         cards: binding_card_infos(&visible_unrecognized),
                         options: missing.clone(),
                         opers: missing,
                         assignments,
                         allow_partial: true,
-                        title: "开局可见卡片绑定".into(),
+                        title: if module.is_some(){"模块部署目标绑定"}else{"开局可见卡片绑定"}.into(),
                         detail: "只绑定部署栏里当前实际可见的干员；尚未出现的召唤物或装置可直接留空，首次部署时会再次暂停并要求绑定。绑定期间不会发送任何游戏输入。".into(),
                     });
                     let choices = wait_for_binding_response(
@@ -1986,8 +2113,10 @@ fn run_once(
                         cancel_flag,
                         ui_window,
                         &events_for_binder,
-                        "开局绑定",
-                        None,
+                        "可见卡片绑定",
+                        module
+                            .as_ref()
+                            .map(|start| (frames, start.pause.frame, Some((start, start.pause)))),
                     )?;
                     log::info!(
                         "startup binding confirmation received with {} visible assignments",
@@ -2017,9 +2146,15 @@ fn run_once(
                             .retain(|binding| binding.name != name && binding.index != index);
                         profile.bindings.push(binding_record(&store, &name, card));
                     }
-                    store.put(key, profile);
+                    anyhow::ensure!(!cancel_flag.load(Ordering::Acquire), "已取消绑定");
+                    if let Some(start) = &module {
+                        start.pause.check(frames)?;
+                        anyhow::ensure!(start.valid(frames), "本局已改变");
+                    } else {
+                        store.put(key, profile);
+                    }
                     store.save()?;
-                    log::info!("startup binding profile and global avatars saved");
+                    log::info!("visible deployment bindings saved");
                     let _ = events_for_binder.send(Progress::BindingCommitted {
                         message: "可见绑定已保存；请手动点击游戏窗口继续复刻".into(),
                     });
@@ -2035,8 +2170,9 @@ fn run_once(
                             "目标召唤物或装置「{target}」尚未出现在部署栏；本轮停止且未推进帧"
                         );
                     }
-                    bridge.reset();
+                    let token = bridge.reset();
                     let _ = events_for_binder.send(Progress::NeedsBinding {
+                        token,
                         cards: binding_card_infos(&cards),
                         options: vec![target.clone()],
                         opers: vec![target.clone()],
@@ -2047,13 +2183,17 @@ fn run_once(
                             "目标「{target}」· F{frame}。游戏必须保持暂停；请从尚未被历史头像识别的卡片中选择目标。取消、游戏恢复或越过目标帧都会安全中止。"
                         ),
                     });
+                    let locked = module
+                        .as_ref()
+                        .map(|_| repl_app::battle_context::Pause::capture(frames))
+                        .transpose()?;
                     let choices = wait_for_binding_response(
                         &bridge,
                         cancel_flag,
                         ui_window,
                         &events_for_binder,
                         "延迟绑定",
-                        Some((frames, frame)),
+                        Some((frames, frame, module.as_ref().zip(locked))),
                     )?;
                     let matches = choices
                         .iter()
@@ -2074,6 +2214,12 @@ fn run_once(
                         card.avatar_height,
                         &card.avatar,
                     );
+                    anyhow::ensure!(!cancel_flag.load(Ordering::Acquire), "已取消延迟绑定");
+                    check_deferred_binding_guard(Some((
+                        frames,
+                        frame,
+                        module.as_ref().zip(locked),
+                    )))?;
                     store.save()?;
                     log::info!("deferred binding avatar for {target} saved");
                     let _ = events_for_binder.send(Progress::BindingCommitted {
@@ -2135,14 +2281,24 @@ fn binding_record(store: &BindingStore, name: &str, card: &repl_vision::Card) ->
     }
 }
 
+type BindingGuard<'a> = (
+    &'a dyn FrameSource,
+    i64,
+    Option<(
+        &'a repl_app::battle_context::ModuleStart,
+        repl_app::battle_context::Pause,
+    )>,
+);
 fn wait_for_binding_response(
     bridge: &BindingBridge,
     cancel: &AtomicBool,
     ui_window: Option<UiWindowControl>,
     events: &mpsc::Sender<Progress>,
     context: &str,
-    deferred_guard: Option<(&dyn FrameSource, i64)>,
+    deferred_guard: Option<BindingGuard<'_>>,
 ) -> anyhow::Result<BindingChoices> {
+    anyhow::ensure!(!cancel.load(Ordering::Acquire), "用户已取消绑定");
+    check_deferred_binding_guard(deferred_guard)?;
     if let Some(window) = ui_window {
         if !window.activate_once() {
             let _ = events.send(Progress::Log(
@@ -2182,10 +2338,16 @@ fn wait_for_binding_response(
     }
 }
 
-fn check_deferred_binding_guard(guard: Option<(&dyn FrameSource, i64)>) -> anyhow::Result<()> {
-    let Some((frames, target_frame)) = guard else {
+fn check_deferred_binding_guard(guard: Option<BindingGuard<'_>>) -> anyhow::Result<()> {
+    let Some((frames, target_frame, module)) = guard else {
         return Ok(());
     };
+    if let Some((start, locked)) = module {
+        anyhow::ensure!(
+            start.valid(frames) && locked.check(frames)?.frame == target_frame,
+            "绑定期间窗口或暂停状态变化"
+        );
+    }
     let Some(snapshot) = frames.latest() else {
         return Ok(());
     };
@@ -2219,13 +2381,19 @@ fn pump_progress(
     pending_choices: Rc<RefCell<BindingChoices>>,
     binding_opers: Rc<RefCell<Vec<String>>>,
 ) {
-    let timer = slint::Timer::default();
+    // 每次调用只有一个进度源。收到终态后释放定时器和通道，连续使用不会积累轮询任务。
+    let timer = Rc::new(slint::Timer::default());
+    let keep_alive = Rc::new(RefCell::new(Some(timer.clone())));
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(60),
         move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
+            let Some(ui) = ui_weak.upgrade() else {
+                keep_alive.borrow_mut().take();
+                return;
+            };
             while let Ok(event) = rx.try_recv() {
+                let terminal = matches!(&event, Progress::Finished { .. } | Progress::Failed(_));
                 match event {
                     Progress::Startup { phase } => {
                         ui.set_phase(phase.zh().into());
@@ -2248,6 +2416,7 @@ fn pump_progress(
                         ui.set_target_frame(target.map_or(-1, |t| t as i32));
                     }
                     Progress::NeedsBinding {
+                        token,
                         cards,
                         options,
                         opers,
@@ -2257,6 +2426,7 @@ fn pump_progress(
                         detail,
                     } => {
                         // 面板的全部内容都从这条事件来：卡片列表、待绑定名单。
+                        ui.set_binding_token(token);
                         let mut option_rows = vec![SharedString::from("— 当前卡片不绑定 —")];
                         option_rows.extend(
                             options
@@ -2311,22 +2481,36 @@ fn pump_progress(
                         append_log(&ui, &log, &message);
                     }
                     Progress::ActionStarted { index, frame } => {
-                        set_row_status(&ui, index, 1);
+                        if !ui.global::<Modules>().get_visible() {
+                            set_row_status(&ui, index, 1);
+                        }
                         ui.set_status_line(
                             format!("第 {frame} 帧：正在派发并等待动作 #{index} 确认").into(),
                         );
                     }
-                    Progress::ActionDone { index } => set_row_status(&ui, index, 2),
-                    Progress::Log(line) => append_log(&ui, &log, &line),
+                    Progress::ActionDone { index } => {
+                        if !ui.global::<Modules>().get_visible() {
+                            set_row_status(&ui, index, 2);
+                        }
+                    }
+                    Progress::Log(line) => {
+                        if ui.global::<Modules>().get_visible() {
+                            ui.global::<Modules>().set_result(line.clone().into());
+                        }
+                        append_log(&ui, &log, &line);
+                    }
                     Progress::Finished {
                         pulses,
                         zero_pulses,
                         overshoots,
                         assumed_actions,
                         continued,
+                        module_id,
                     } => {
                         ui.set_running(false);
-                        let summary = if !continued {
+                        let summary = if let Some(id) = module_id {
+                            format!("模块 #{id} 完成 · 末帧保持暂停 · 逐帧 {pulses} 次 · 不计入 M9")
+                        } else if !continued {
                             format!(
                                 "复刻完成。脉冲 {pulses} 次（空脉冲 {zero_pulses}，跨帧 {overshoots}）"
                             )
@@ -2353,10 +2537,13 @@ fn pump_progress(
                         append_log(&ui, &log, &format!("中止：{why}"));
                     }
                 }
+                if terminal {
+                    keep_alive.borrow_mut().take();
+                    break;
+                }
             }
         },
     );
-    std::mem::forget(timer);
 }
 
 fn set_row_status(ui: &MainWindow, index: usize, status: i32) {
@@ -3093,6 +3280,89 @@ mod editor_callback_tests {
     }
 
     #[test]
+    fn module_editor_operates_offline_preserves_unsaved_job_and_invalidates_preview() {
+        let ui = test_ui();
+        let ruler = Arc::new(repl_frames::source::fake::FakeFrameSource::new([]));
+        let mut ordinary =
+            EditorState::open(include_str!("../../../examples/test1.json"), None).unwrap();
+        ordinary.set_title("未保存的普通作业");
+        let editor = Rc::new(RefCell::new(ordinary));
+        let timer = module_controller::install(
+            &ui,
+            module_controller::Services {
+                editor: editor.clone(),
+                copilot: Rc::new(RefCell::new(None)),
+                pack: Rc::new(RefCell::new(None)),
+                ruler: ruler.clone(),
+                config: Rc::new(RefCell::new(Config::default())),
+                cancel: Arc::new(AtomicBool::new(false)),
+                bridge: Arc::new(BindingBridge::default()),
+                log: Rc::new(RefCell::new(String::new())),
+                pending_choices: Rc::new(RefCell::new(Vec::new())),
+                binding_opers: Rc::new(RefCell::new(Vec::new())),
+            },
+            repl_app::module_library::Library::default(),
+            String::new(),
+        );
+        let click = |label: &str| button(&ui, label).invoke_accessible_default_action();
+        let m = ui.global::<Modules>();
+        click("多选");
+        m.invoke_command("box".into(), "150,249".into());
+        assert_eq!(m.get_selection(), "已选 4 步");
+        click("模块");
+        assert!(m.get_visible() && m.get_editing());
+        m.set_range("150-249".into());
+        click("从当前作业提取");
+        assert_eq!(m.get_rows().row_count(), 4);
+        click("预览");
+        assert!(m.get_notice().contains("桃金娘"), "{}", m.get_notice());
+        m.invoke_command("value".into(), "tile_a5=[3,2]".into());
+        m.set_start("1280".into());
+        click("预览");
+        assert!(m.get_summary().contains("F1379"), "{}", m.get_notice());
+        let field = text_input_with_value(&ui, "1280");
+        field.mock_single_click(PointerEventButton::Left);
+        field.set_accessible_value("2500");
+        assert_eq!(m.get_summary(), "待预览");
+        click("预览");
+        assert!(m.get_summary().contains("F2599"));
+        click("合并插入");
+        assert_eq!(editor.borrow().document().actions().len(), 6);
+        click("合并插入");
+        assert_eq!(
+            editor.borrow().document().actions().len(),
+            10,
+            "{}",
+            m.get_notice()
+        );
+        assert!(editor.borrow_mut().undo());
+        assert_eq!(editor.borrow().document().actions().len(), 6);
+        assert_eq!(editor.borrow().document().title(), "未保存的普通作业");
+        assert!(editor.borrow().is_dirty());
+        m.invoke_command("select".into(), "a3".into());
+        m.set_field("location".into());
+        m.set_param_id("tile".into());
+        click("转为参数");
+        m.set_replacement("spot".into());
+        click("改名");
+        assert_eq!(m.get_position(), "$spot");
+        m.set_param_id("spot".into());
+        m.set_replacement("".into());
+        click("删除参数");
+        assert!(m.get_notice().contains("a3"));
+        click("撤销");
+        assert_eq!(m.get_position(), "$tile");
+        click("重做");
+        assert_eq!(m.get_position(), "$spot");
+        click("返回模块库");
+        assert!(!m.get_editing());
+        assert!(!m.get_armed());
+        assert!(!ui.get_running());
+        assert!(ruler.sent.lock().unwrap().is_empty());
+        drop(timer);
+    }
+
+    #[test]
     fn editor_toolbar_buttons_reach_their_callbacks() {
         let ui = test_ui();
         let log = events();
@@ -3330,9 +3600,7 @@ mod editor_callback_tests {
             "每张可见卡片都必须从作业编队下拉选择，而不是自由输入"
         );
 
-        let bridge = BindingBridge {
-            response: Mutex::new(None),
-        };
+        let bridge = BindingBridge::default();
         submit_binding_confirmation(&ui, &bridge, vec![(1, "桃金娘".into())]);
         assert!(
             ui.get_binding_visible(),
@@ -3368,10 +3636,12 @@ mod editor_callback_tests {
 
     #[test]
     fn binding_bridge_delivers_confirmation_once() {
-        let bridge = BindingBridge {
-            response: Mutex::new(None),
-        };
-        bridge.submit(BindingResponse::Confirm(vec![(3, "极境".into())]));
+        let bridge = BindingBridge::default();
+        let stale = bridge.reset();
+        let token = bridge.reset();
+        assert!(!bridge.submit(stale, BindingResponse::Cancel));
+        assert!(bridge.submit(token, BindingResponse::Confirm(vec![(3, "极境".into())])));
+        assert!(!bridge.submit(token, BindingResponse::Cancel));
         match bridge.take() {
             Some(BindingResponse::Confirm(choices)) => {
                 assert_eq!(choices, vec![(3, "极境".into())]);
@@ -3379,6 +3649,7 @@ mod editor_callback_tests {
             _ => panic!("confirmation was not delivered"),
         }
         assert!(bridge.take().is_none());
+        assert!(!bridge.submit(token, BindingResponse::Cancel));
     }
 
     #[test]
@@ -3462,6 +3733,23 @@ mod editor_callback_tests {
             formation_for_mode(&RunMode::Continue(plan), Some("扫描")),
             None
         );
+        let module = RunMode::Module(repl_app::battle_context::ModuleStart {
+            id: 1,
+            pause: repl_app::battle_context::Pause {
+                frame: 0,
+                sample: 7,
+                epoch: Default::default(),
+            },
+            window: repl_capture::GameWindow::from_raw(0),
+            geometry: repl_capture::ClientGeometry {
+                width: 1280,
+                height: 720,
+                origin: Point::ZERO,
+            },
+            dpi: 96,
+            field: Default::default(),
+        });
+        assert_eq!(formation_for_mode(&module, Some("扫描")), None);
     }
 
     /// 刻意保留的源码扫描：它守的是“只读扫描不得依赖输入接口”这条架构边界。

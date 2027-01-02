@@ -36,6 +36,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const RECONNECT_DELAY: Duration = Duration::from_millis(800);
 
 struct Shared {
+    epoch: crate::source::Epoch,
     status: ConnectionStatus,
     latest: Option<Snapshot>,
     /// 正在 `wait_next` 里阻塞的调用方数量。>0 时 worker 主动轮询。
@@ -60,6 +61,7 @@ impl Inner {
             guard.status = status;
             if !status.is_connected() {
                 // 断线后旧快照不再代表现实，清掉以免状态机拿着陈旧帧数继续跑。
+                guard.epoch.connection = guard.epoch.connection.wrapping_add(1);
                 guard.latest = None;
             }
             guard.revision = guard.revision.wrapping_add(1);
@@ -69,6 +71,8 @@ impl Inner {
 
     fn publish(&self, snapshot: Snapshot) {
         let mut guard = self.shared.lock().expect("shared state poisoned");
+        let Shared { epoch, latest, .. } = &mut *guard;
+        epoch.observe(latest.as_ref(), &snapshot);
         guard.latest = Some(snapshot);
         guard.revision = guard.revision.wrapping_add(1);
         self.cv.notify_all();
@@ -102,6 +106,7 @@ impl RulerClient {
         let inner = Arc::new(Inner {
             shared: Mutex::new(Shared {
                 status: ConnectionStatus::Disconnected,
+                epoch: Default::default(),
                 latest: None,
                 waiters: 0,
                 revision: 0,
@@ -164,6 +169,13 @@ impl Drop for RulerClient {
 }
 
 impl FrameSource for RulerClient {
+    fn epoch(&self) -> crate::source::Epoch {
+        self.inner
+            .shared
+            .lock()
+            .expect("shared state poisoned")
+            .epoch
+    }
     fn status(&self) -> ConnectionStatus {
         self.inner
             .shared

@@ -1,0 +1,46 @@
+{
+  "kind": "operation_module",
+  "schema_version": 1,
+  "id": "external",
+  "revision": 1,
+  "title": "待确认桃金娘位置",
+  "stage": {
+    "mode": "fixed",
+    "stage_id": "main_01-07"
+  },
+  "actions": [
+    {
+      "id": "bagpipe",
+      "at": 0,
+      "type": "Deploy",
+      "name": "风笛",
+      "location": [
+        2,
+        3
+      ],
+      "direction": "Left"
+    },
+    {
+      "id": "skill",
+      "at": 90,
+      "type": "Skill",
+      "target": {
+        "deployment": "bagpipe"
+      }
+    },
+    {
+      "id": "myrtle",
+      "at": 90,
+      "type": "Retreat",
+      "name": "桃金娘"
+    },
+    {
+      "id": "leave",
+      "at": 99,
+      "type": "Retreat",
+      "target": {
+        "deployment": "bagpipe"
+      }
+    }
+  ]
+}

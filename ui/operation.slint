@@ -1,0 +1,298 @@
+import {Button, LineEdit, ComboBox, ScrollView, TextEdit, CheckBox, Slider} from "std-widgets.slint";
+import {Theme, SectionTitle} from "theme.slint";
+
+export struct ModuleItem {key:string, label:string, detail:string, selected:bool, offset:int}
+export struct ModuleCell {xx:int, yy:int, terrain:int, marked:bool}
+export global Modules {
+    in-out property <bool> visible;
+    in-out property <bool> editing;
+    in-out property <bool> armed;
+    in-out property <bool> locked;
+    in-out property <bool> dirty;
+    in-out property <bool> advanced;
+    in-out property <bool> fixed;
+    in-out property <bool> multi;
+    in-out property <string> selection;
+    in-out property <string> title;
+    in-out property <string> identity;
+    in-out property <string> stage;
+    in-out property <string> start: "0";
+    in-out property <string> cursor;
+    in-out property <string> known: "{}";
+    in-out property <string> source;
+
+    in-out property <string> preset;
+    in-out property <string> filter;
+    in-out property <string> tags;
+    in-out property <string> key;
+    in-out property <string> feedback;
+    in-out property <string> summary;
+    in-out property <string> notice;
+    in-out property <string> locked-label;
+    in-out property <string> anchor;
+    in-out property <string> range;
+    in-out property <string> action-id;
+    in-out property <string> at: "0";
+    in-out property <string> operator;
+    in-out property <string> position;
+    in-out property <string> facing: "Right";
+    in-out property <string> target;
+    in-out property <string> note;
+    in-out property <string> param-id;
+    in-out property <string> replacement;
+    in-out property <string> field: "location";
+    in-out property <string> actor;
+    in-out property <string> result;
+    in-out property <string> cell;
+    in-out property <string> picked;
+    in-out property <string> calibration;
+    in-out property <string> outline;
+    in-out property <[ModuleItem]> library;
+    in-out property <[ModuleItem]> presets;
+    in-out property <[ModuleItem]> rows;
+    in-out property <[ModuleItem]> inputs;
+    in-out property <[ModuleItem]> records;
+    in-out property <[ModuleCell]> cells;
+    in-out property <int> map-width;
+    in-out property <int> map-height;
+    in-out property <int> duration;
+    callback command(string,string);
+    callback invalidate();
+
+}
+component Label inherits Text {
+    color: Theme.text-dim; font-size: 12px; vertical-alignment:center; overflow:elide;
+}
+component Edit inherits LineEdit { min-width: 42px; }
+component Item inherits Rectangle {
+    in property <ModuleItem> entry;
+    callback choose();
+    min-height: 48px; border-radius:4px;
+    background: root.entry.selected ? Theme.accent-soft : touch.has-hover ? Theme.panel-alt : Theme.well;
+    VerticalLayout {padding:6px;spacing:3px;
+        Label {color: root.entry.selected ? Theme.accent : Theme.text; text:root.entry.label; font-weight:600;}
+        Label {text:root.entry.detail; font-size:11px;}
+    }
+    touch:=TouchArea {clicked=>{root.choose();}}
+}
+component ParameterInput inherits VerticalLayout {
+    in property <ModuleItem> entry;
+    spacing: 3px;
+    Label {text: root.entry.label; color:Theme.text;}
+    HorizontalLayout {spacing:4px;
+        Edit {
+            text: root.entry.detail;
+            placeholder-text: "使用预设或默认值";
+            edited(value)=>{Modules.command("value",root.entry.key + "=" + value);}
+        }
+        if root.entry.selected: Button {text:"选格";clicked=>{Modules.command("choose-tile",root.entry.key);}}
+        if root.entry.selected: Button {text:"鼠标";clicked=>{Modules.command("cursor",root.entry.key);}}
+    }
+}
+component DocumentTools inherits VerticalLayout {
+    spacing:6px;
+    HorizontalLayout {spacing:4px;
+        Edit {text <=> Modules.title;placeholder-text:"模块标题";edited(v)=>{Modules.invalidate();}}
+        CheckBox {text:"固定关卡";checked <=> Modules.fixed;toggled=>{Modules.invalidate();}}
+        Button {text:"应用标题与关卡";clicked=>{Modules.command("metadata","");}}
+    }
+    HorizontalLayout {spacing:4px;
+        Button {text:"+ 部署";clicked=>{Modules.command("add","Deploy");}}
+        Button {text:"+ 技能";clicked=>{Modules.command("add","Skill");}}
+        Button {text:"+ 撤退";clicked=>{Modules.command("add","Retreat");}}
+        Button {text:"+ 注释";clicked=>{Modules.command("add","Output");}}
+    }
+    HorizontalLayout {spacing:4px;
+        Label {text:"+";}
+        Edit {text <=> Modules.at;placeholder-text:"偏移";edited(v)=>{Modules.invalidate();}}
+        Edit {text <=> Modules.operator; placeholder-text:"干员或 $参数";edited(v)=>{Modules.invalidate();}}
+        Edit {text <=> Modules.position; placeholder-text:"[x,y] 或 $格";edited(v)=>{Modules.invalidate();}}
+        Edit {text <=> Modules.facing; placeholder-text:"方向";edited(v)=>{Modules.invalidate();}}
+    }
+    HorizontalLayout {spacing:4px;
+        Edit {text <=> Modules.target;placeholder-text:"部署标识或 $目标";edited(v)=>{Modules.invalidate();}}
+        Edit {text <=> Modules.note;placeholder-text:"说明";edited(v)=>{Modules.invalidate();}}
+        Button {text:"更新动作";clicked=>{Modules.command("update","");}}
+    }
+    HorizontalLayout {spacing:4px;
+        Label {text:"选中  " + Modules.action-id;horizontal-stretch:1;}
+        Button {text:"引用部署";clicked=>{Modules.command("use-deployment","");}}
+        Button {text:"上移";clicked=>{Modules.command("up","");}}
+        Button {text:"下移";clicked=>{Modules.command("down","");}}
+        Button {text:"删除动作";clicked=>{Modules.command("delete","");}}
+    }
+    HorizontalLayout {spacing:4px;
+        ComboBox {model:["location","name","at","direction","target"];current-value <=> Modules.field;min-width:70px;}
+        Edit {text <=> Modules.param-id;placeholder-text:"参数标识";}
+        Button {text:"转为参数";clicked=>{Modules.command("convert","");}}
+    }
+    HorizontalLayout {spacing:4px;
+        Edit {text <=> Modules.replacement;placeholder-text:"新标识 / 替代参数";}
+        Button {text:"改名";clicked=>{Modules.command("rename","");}}
+        Button {text:"删除参数";clicked=>{Modules.command("remove-param","");}}
+    }
+}
+component MapPicker inherits VerticalLayout {
+    spacing:4px;
+    Label {text: "逻辑地图  ·  " + (Modules.picked == "" ? "选格后可登记" : Modules.picked);}
+    Rectangle {
+        property <length> pitch: min(26px, (self.width - 4px) / max(1,Modules.map-width));
+        height:max(48px,Modules.map-height * self.pitch + 4px);background:Theme.well;clip:true;
+        for cell in Modules.cells: Rectangle {
+            x: 2px + cell.xx * parent.pitch; y: 2px + cell.yy * parent.pitch;
+            width: parent.pitch - 1px; height: parent.pitch - 1px;
+            background: cell.marked ? Theme.accent : touch.has-hover ? Theme.idle : cell.terrain == 1 ? Theme.kind-deploy : cell.terrain == 2 ? Theme.kind-skill : cell.terrain == 3 ? Theme.accent-soft : Theme.panel-alt;
+            touch:=TouchArea {clicked=>{Modules.command("tile","["+cell.xx+","+cell.yy+"]");}}
+        }
+        if Modules.cells.length == 0: Label {text:"填入 stageId 后点“载入地图”";horizontal-alignment:center;}
+    }
+}
+export component OperationPanel inherits VerticalLayout {
+    in property <bool> running;
+    in property <string> status;
+    in property <string> live;
+    spacing:6px; padding:10px;
+    HorizontalLayout {spacing:6px;
+        Button {text:Modules.editing ? "返回模块库" : "编辑模块";enabled:!root.running && !Modules.locked;clicked=>{Modules.command("page",Modules.editing ? "run" : "edit");}}
+        Label {text:Modules.identity + (Modules.dirty ? "  ·  未保存" : ""); color:Theme.text; horizontal-stretch:1;min-width:40px;}
+        Label {text:"尺子  " + root.live;color:Theme.accent;}
+        if Modules.editing: Button {text:"保存模块";primary:true;clicked=>{Modules.command("save","");}}
+        if !Modules.editing: Button {text: Modules.armed ? "停止使用" : "本局启用";clicked=>{Modules.command("arm","");}}
+        if !Modules.editing: Button {text:Modules.locked ? "确认执行" : "执行模块";enabled:Modules.armed && !root.running;primary:true;clicked=>{Modules.command("run","");}}
+        if !Modules.editing: Button {text:"停止";enabled:root.running || Modules.locked;clicked=>{Modules.command("stop","");}}
+    }
+    Rectangle {background:Theme.well;min-height:38px;
+        HorizontalLayout {padding:7px;spacing:6px;
+            Label {text:Modules.locked-label; color:Theme.accent;}
+            Text {text:root.running ? root.status : Modules.notice; color:Theme.text;wrap:word-wrap; font-size:12px;vertical-alignment:center;horizontal-stretch:1;}
+        }
+    }
+    scroll:=ScrollView {
+        vertical-stretch:1;
+        viewport-width:max(956px,self.visible-width);
+        HorizontalLayout {
+            width:scroll.viewport-width;spacing:10px;
+            Rectangle {width:220px;background:Theme.surface;
+                VerticalLayout {padding:9px;spacing:7px;alignment:start;
+                    SectionTitle {text:"模块库";hint:"本机";}
+                    HorizontalLayout {spacing:4px;
+                        Button {text:"新建";clicked=>{Modules.command("new","");}}
+                        Button {text:"导入";clicked=>{Modules.command("open","");}}
+                        Button {text:"复制";clicked=>{Modules.command("copy","");}}
+                    }
+                    Edit {text <=> Modules.filter;placeholder-text:"搜索名称、关卡或标签";edited(v)=>{Modules.command("search",v);}}
+                    for entry in Modules.library: Item {entry:entry;choose=>{Modules.command("load",entry.key);}}
+                    Edit {text <=> Modules.tags;placeholder-text:"标签";}
+                    HorizontalLayout {spacing:4px;
+                        Button {text:"存标签";clicked=>{Modules.command("tags","");}}
+                        Button {text:"收藏";clicked=>{Modules.command("favorite","");}}
+                        Button {text:"移出";clicked=>{Modules.command("remove","");}}
+                    }
+                    if Modules.editing && Modules.dirty: Button {text:"放弃草稿";clicked=>{Modules.command("discard","");}}
+                    Button {text:"导出模块与依赖";clicked=>{Modules.command("export","");}}
+                    if Modules.editing: VerticalLayout {spacing:6px;
+                        SectionTitle {text:"普通作业";hint:Modules.selection;}
+                        Edit {text <=> Modules.range;placeholder-text:"区间 150-249 或多选";}
+                        Edit {text <=> Modules.anchor;placeholder-text:"零点，留空取首动作";}
+                        Button {text:"从当前作业提取";clicked=>{Modules.command("extract","");}}
+                        HorizontalLayout {spacing:4px;
+                            Button {text:"合并插入";clicked=>{Modules.command("merge","");}}
+                            Button {text:"顺延插入";clicked=>{Modules.command("shift","");}}
+                        }
+                        Label {text:"插入帧使用预览起点";}
+                    }
+                    if !Modules.editing: VerticalLayout {spacing:6px;
+                        SectionTitle {text:"预设";hint:"只在本机生效";}
+                        for entry in Modules.presets: Item {entry:entry;choose=>{Modules.command("preset",entry.key);}}
+                        Edit {text <=> Modules.preset;placeholder-text:"给预设起个名字";}
+                        Button {text:"保存为预设";clicked=>{Modules.command("save-preset","");}}
+                        Button {text:"导出预设";clicked=>{Modules.command("export-preset","");}}
+                        Edit {text <=> Modules.key;placeholder-text:"功能键 F1 至 F24";}
+                        HorizontalLayout {spacing:4px;
+                            Button {text:"绑定";clicked=>{Modules.command("bind","preset");}}
+                            Button {text:"解绑";clicked=>{Modules.command("bind","clear");}}
+                        }
+                        HorizontalLayout {spacing:4px;
+                            Button {text:"设停止键";clicked=>{Modules.command("bind","@stop");}}
+                            Button {text:"快捷面板";clicked=>{Modules.command("bind","@quick");}}
+                        }
+                        Text {text:Modules.feedback;color:Theme.text-dim;wrap:word-wrap;font-size:12px;}
+                    }
+                }
+            }
+            Rectangle {background:Theme.surface;horizontal-stretch:1;min-width:390px;
+                VerticalLayout {padding:10px;spacing:7px;alignment:start;
+                    SectionTitle {text:Modules.editing ? "相对时间轴" : "本次动作";hint:Modules.summary;}
+                    HorizontalLayout {spacing:4px;
+                        Edit {text <=> Modules.stage;enabled:!Modules.armed;placeholder-text:"确切 stageId";edited(v)=>{Modules.invalidate();}}
+                        Button {text:"载入地图";clicked=>{Modules.command("map","");}}
+                        Button {text:"预览";primary:true;clicked=>{Modules.command("preview","");}}
+                    }
+                    HorizontalLayout {spacing:4px;
+                        Label {text:"预览起点 F";}
+                        Edit {text <=> Modules.start;enabled:!Modules.locked;edited(v)=>{Modules.invalidate();}}
+                        Button {text:"读取尺子";enabled:!Modules.locked;clicked=>{Modules.command("ruler","");}}
+                        Button {text:"清空本次";clicked=>{Modules.command("reset","");}}
+                    }
+                    if Modules.editing: HorizontalLayout {spacing:4px;
+                        Button {text:"撤销";clicked=>{Modules.command("undo","");}}
+                        Button {text:"重做";clicked=>{Modules.command("redo","");}}
+                        Button {text:Modules.advanced ? "动作表单" : "编辑 JSON";clicked=>{Modules.command("advanced","");}}
+                        if Modules.advanced: Button {text:"应用草稿";clicked=>{Modules.command("apply","");}}
+                    }
+                    if Modules.editing && !Modules.advanced: DocumentTools {}
+                    if Modules.editing && Modules.advanced: TextEdit {height:300px;text <=> Modules.source;edited=>{Modules.dirty = true; Modules.invalidate();}}
+                    if Modules.rows.length > 0: HorizontalLayout {
+                        Label {text:"+0";color:Theme.accent;}
+                        Slider {minimum:1;maximum:12;value <=> zoom.scale;horizontal-stretch:1;}
+                        Label {text:"+"+Modules.duration;}
+                    }
+                    zoom:=ScrollView {height:Modules.rows.length == 0 ? 1px : 66px;property <float> scale:3;
+                        viewport-width:max(self.visible-width, min(1000000px, Modules.duration * self.scale * 1px + 65px));
+                        Rectangle {width:zoom.viewport-width;height:46px;background:Theme.well;
+                            TouchArea {clicked=>{Modules.at=""+round(self.mouse-x / 1px / zoom.scale);}}
+                            for entry in Modules.rows: Rectangle {
+                                x:entry.offset * zoom.scale * 1px;width:2px;background:Theme.accent;
+                                Label {x:3px;width:54px;text:"+"+entry.offset;color:Theme.text;}
+                            }
+                        }
+                    }
+                    for entry in Modules.rows: Item {entry:entry;choose=>{Modules.command("select",entry.key);}}
+                    if Modules.rows.length == 0: Label {text:"添加动作或打开模块，再点预览。";}
+                }
+            }
+            Rectangle {width:290px;background:Theme.surface;
+                VerticalLayout {padding:10px;spacing:7px;alignment:start;
+                    SectionTitle {text:"参数";hint:"本次填写优先";}
+                    for entry in Modules.inputs: ParameterInput {entry:entry;}
+                    MapPicker {}
+                    if Modules.editing: VerticalLayout {spacing:5px;
+                        Label {text:"假设鼠标格与场上目标（只用于预览）";}
+                        Edit {text <=> Modules.cursor;placeholder-text:"[3,2]";edited(v)=>{Modules.invalidate();}}
+                        Edit {text <=> Modules.known;placeholder-text:"名称到格子的 JSON 对象";edited(v)=>{Modules.invalidate();}}
+                    }
+                    if !Modules.editing: VerticalLayout {spacing:6px;
+                        Text {text:Modules.result;color:Theme.text;wrap:word-wrap;font-size:12px;}
+                        SectionTitle {text:"本局战场";hint:Modules.cell;}
+                        Edit {text <=> Modules.actor;placeholder-text:"登记干员名称";}
+                        HorizontalLayout {spacing:4px;
+                            Button {text:"登记";clicked=>{Modules.command("register","");}}
+                            Button {text:"移除";clicked=>{Modules.command("unregister","");}}
+                            Button {text:"清空";clicked=>{Modules.command("clear","");}}
+                        }
+                        HorizontalLayout {spacing:4px;
+                            Button {text:"已手动变更";clicked=>{Modules.command("manual","");}}
+                            Button {text:"新一局";clicked=>{Modules.command("new-battle","");}}
+                        }
+                        for entry in Modules.records: Item {entry:entry;choose=>{Modules.command("record",entry.key);}}
+                        if Modules.outline != "": Rectangle {
+                            height:142px; background:Theme.well;
+                            Path {viewbox-width:1280;viewbox-height:720;commands:Modules.outline;fill:Theme.accent-soft;stroke:Theme.accent;stroke-width:1px;}
+                        }
+                        Text {text:Modules.calibration;wrap:word-wrap;font-size:12px;color:Theme.text-dim;}
+                    }
+                }
+            }
+        }
+    }
+}

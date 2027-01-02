@@ -25,6 +25,7 @@ pub mod gesture;
 pub mod job_document;
 pub mod level;
 pub mod machine;
+pub mod operation_module;
 pub mod tile;
 pub mod viewport;
 

@@ -2,7 +2,7 @@
 
 **Arknights Operation Replicator** 是面向《明日方舟》PC 客户端的帧级作业编辑与复刻工具。
 
-当前版本：**0.3.1**。
+当前开发版为 **0.4.0-dev.1**。操作模块的真实游戏验收仍待完成。
 
 它使用 [ArknightsCostBarRuler](https://github.com/ZeroAd-06/ArknightsCostBarRuler) 提供的绝对逻辑帧
 作为唯一时间基准，并通过 [Arknights Frame Assistant](https://github.com/CloudTracey/arknights-frame-assistant) 完成暂停、恢复、逐帧、技能和撤退。
@@ -27,6 +27,13 @@
 > [当前版本实机验收](docs/REAL_MACHINE_ACCEPTANCE.md) 验证。
 
 ## 功能
+
+### 操作模块
+
+在任意可信一倍速暂停帧调用固定片段或参数模板。编辑页支持离线预览、提取和插入，模块页可维护预设、本局位置与关卡快捷键。起点在触发时锁定，`+0` 会执行，正常完成后游戏保持暂停。默认不监听按键。
+
+- [使用说明和故障恢复](docs/OPERATION_MODULE_GUIDE.md) · [临时阻挡样例](examples/short-block.module.json) · [固定片段样例](examples/vanguard.module.json)
+- [实机验收 R01–R08](docs/OPERATION_MODULE_PLAN.md#verification) 单独记录，模块结果不计入普通精确复刻验收。
 
 ### 帧级复刻
 

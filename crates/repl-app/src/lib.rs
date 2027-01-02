@@ -3,8 +3,10 @@
 
 //! `repl-app` —— 编排层：把帧源、输入注入、识别、状态机接到一起。
 
+pub mod battle_context;
 pub mod config;
 pub mod editor;
+pub mod module_library;
 pub mod runner;
 pub mod session;
 

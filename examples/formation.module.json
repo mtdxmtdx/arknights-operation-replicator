@@ -1,0 +1,116 @@
+{
+  "kind": "operation_module",
+  "schema_version": 1,
+  "id": "formation",
+  "revision": 1,
+  "title": "双人阵型",
+  "stage": {
+    "mode": "any"
+  },
+  "parameters": [
+    {
+      "id": "anchor",
+      "type": "tile",
+      "label": "锚点",
+      "required": true
+    },
+    {
+      "id": "turn",
+      "type": "frames",
+      "label": "顺时针旋转角度",
+      "default": 90
+    }
+  ],
+  "actions": [
+    {
+      "id": "front",
+      "at": 0,
+      "type": "Deploy",
+      "name": "风笛",
+      "location": {
+        "anchor": {
+          "param": "anchor"
+        },
+        "offset": [
+          0,
+          0
+        ],
+        "rotation": {
+          "param": "turn"
+        }
+      },
+      "direction": "Right"
+    },
+    {
+      "id": "support",
+      "at": 0,
+      "type": "Call",
+      "module_id": "flank",
+      "revision": 1,
+      "values": {
+        "anchor": {
+          "param": "anchor"
+        },
+        "turn": {
+          "param": "turn"
+        }
+      }
+    }
+  ],
+  "dependencies": [
+    {
+      "kind": "operation_module",
+      "schema_version": 1,
+      "id": "flank",
+      "revision": 1,
+      "title": "侧翼临时阻挡",
+      "stage": {
+        "mode": "any"
+      },
+      "parameters": [
+        {
+          "id": "anchor",
+          "type": "tile",
+          "label": "锚点",
+          "required": true
+        },
+        {
+          "id": "turn",
+          "type": "frames",
+          "label": "顺时针旋转角度",
+          "default": 90
+        }
+      ],
+      "actions": [
+        {
+          "id": "place",
+          "at": 0,
+          "type": "Deploy",
+          "name": "砾",
+          "location": {
+            "anchor": {
+              "param": "anchor"
+            },
+            "offset": [
+              1,
+              0
+            ],
+            "mirror": true,
+            "rotation": {
+              "param": "turn"
+            }
+          },
+          "direction": "Right"
+        },
+        {
+          "id": "leave",
+          "at": 15,
+          "type": "Retreat",
+          "target": {
+            "deployment": "place"
+          }
+        }
+      ]
+    }
+  ]
+}

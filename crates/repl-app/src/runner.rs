@@ -25,7 +25,11 @@ use repl_core::{
 use repl_frames::{FrameError, FrameSource, Snapshot};
 use repl_input::{precise_sleep, TimerResolution};
 
-use crate::{config::Config, session::Session};
+use crate::{
+    battle_context::{ModuleStart, Pause},
+    config::Config,
+    session::Session,
+};
 
 /// 编队绑定回调：拿到会话去做识别和交互，返回 `true` 表示绑定完成。
 /// Whether the binding callback may ask the user to fill the binding panel.
@@ -35,19 +39,20 @@ pub enum BindingMode {
     InteractiveAllowed,
 }
 
-/// A new execution session always starts in one of these two modes.
+/// 各入口共用绝对帧执行器，只有风险继续允许跳过前缀。
 #[derive(Clone, Debug)]
 pub enum RunMode {
     /// Normal, precise replication requested while the ruler is paused at frame 0.
     FromZero,
     /// Risk-accepted continuation from a frozen, user-confirmed cutoff.
     Continue(ContinuationPlan),
+    Module(ModuleStart),
 }
 
 impl RunMode {
     fn create_machine(&self, copilot: Copilot, config: &Config) -> Machine {
         let machine = match self {
-            Self::FromZero => Machine::new(copilot),
+            Self::FromZero | Self::Module(_) => Machine::new(copilot),
             Self::Continue(plan) => Machine::with_continuation(copilot, plan),
         };
         // 运行方式只决定起点，所有来源的绝对帧动作共用本次启动时的提前量。
@@ -56,7 +61,7 @@ impl RunMode {
 
     pub fn assumed_action_count(&self) -> usize {
         match self {
-            Self::FromZero => 0,
+            Self::FromZero | Self::Module(_) => 0,
             Self::Continue(plan) => plan.assumed_action_count(),
         }
     }
@@ -118,6 +123,7 @@ pub enum Progress {
     /// 需要用户完成编队绑定。带上识别出的卡片和待绑定的干员名 ——
     /// UI 的全部展示内容都来自这条事件，别的地方不维护绑定状态。
     NeedsBinding {
+        token: i32,
         cards: Vec<BindingCardInfo>,
         /// 下拉菜单允许选择的完整作业编队/当前延迟目标。
         options: Vec<String>,
@@ -146,6 +152,7 @@ pub enum Progress {
         overshoots: u32,
         assumed_actions: usize,
         continued: bool,
+        module_id: Option<u64>,
     },
     Failed(String),
 }
@@ -189,6 +196,8 @@ pub struct Runner<'a> {
     events: mpsc::Sender<Progress>,
     cancel: Arc<AtomicBool>,
     binder: BindingHandler<'a>,
+    confirmed: usize,
+    pending: Option<usize>,
 }
 
 impl<'a> Runner<'a> {
@@ -217,6 +226,8 @@ impl<'a> Runner<'a> {
             events,
             cancel,
             binder,
+            confirmed: 0,
+            pending: None,
         }
     }
 
@@ -242,20 +253,55 @@ impl<'a> Runner<'a> {
         // 无论成功还是失败，都抬起可能卡住的触控输入。
         self.session.release_inputs();
 
-        match &result {
-            Ok(()) => {
-                let t = self.machine.step_stats();
-                let _ = self.events.send(Progress::Finished {
-                    pulses: t.pulses,
-                    zero_pulses: t.zero_frame_pulses,
-                    overshoots: t.overshoot_pulses,
-                    assumed_actions: self.run_mode.assumed_action_count(),
-                    continued: matches!(&self.run_mode, RunMode::Continue(_)),
-                });
+        if let RunMode::Module(start) = &self.run_mode {
+            if let Some(index) = self.pending {
+                start.field.lock().unwrap().record(
+                    &self.machine.copilot().actions[index],
+                    start.id,
+                    false,
+                );
             }
-            Err(e) => {
-                let _ = self.events.send(Progress::Failed(e.to_string()));
-            }
+            let status = self
+                .frames
+                .latest()
+                .filter(|s| s.frame_reading_is_trustworthy())
+                .map_or_else(
+                    || "状态未知".to_string(),
+                    |s| format!("F{} {}", s.total_elapsed_frames, s.battle_state_str()),
+                );
+            let remaining = self.machine.copilot().actions.len()
+                - self.confirmed
+                - usize::from(self.pending.is_some());
+            self.note(format!(
+                "模块 #{} {} · 已确认 {} 步 · 可能已派发但未确认 {} · 未执行 {} 步 · {}",
+                start.id,
+                if result.is_ok() {
+                    "完成"
+                } else if self.cancel.load(Ordering::Acquire) {
+                    "已停止"
+                } else {
+                    "失败"
+                },
+                self.confirmed,
+                self.pending
+                    .map_or_else(|| "无".to_owned(), |i| format!("第 {} 步", i + 1)),
+                remaining,
+                status
+            ));
+        }
+        if result.is_ok() {
+            let t = self.machine.step_stats();
+            let _ = self.events.send(Progress::Finished {
+                pulses: t.pulses,
+                zero_pulses: t.zero_frame_pulses,
+                overshoots: t.overshoot_pulses,
+                assumed_actions: self.run_mode.assumed_action_count(),
+                module_id: match &self.run_mode {
+                    RunMode::Module(start) => Some(start.id),
+                    _ => None,
+                },
+                continued: matches!(&self.run_mode, RunMode::Continue(_)),
+            });
         }
         result
     }
@@ -264,6 +310,9 @@ impl<'a> Runner<'a> {
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 self.machine.user_abort();
+            }
+            if let RunMode::Module(start) = &self.run_mode {
+                anyhow::ensure!(start.valid(self.frames), "模块窗口、几何、战斗或连接变化");
             }
             self.report_phase();
 
@@ -288,6 +337,13 @@ impl<'a> Runner<'a> {
                         self.machine.cursor(),
                         self.machine.target()
                     );
+                    if matches!(self.run_mode, RunMode::Module(_)) {
+                        let pause = Pause::capture(self.frames)?;
+                        anyhow::ensure!(
+                            pause.frame == self.machine.cursor(),
+                            "恢复前暂停帧发生变化"
+                        );
+                    }
                     self.session.resume_battle()?;
                     self.machine.completed(Completion::ResumeSent);
                 }
@@ -298,6 +354,13 @@ impl<'a> Runner<'a> {
                     // （选中 UI 动画、费用条抖动等都会在这里安全地结束）。
                     if self.machine.phase() == Phase::Stepping {
                         precise_sleep(SLOW_STEP_PAUSE);
+                    }
+                    if matches!(self.run_mode, RunMode::Module(_)) {
+                        let pause = Pause::capture(self.frames)?;
+                        anyhow::ensure!(
+                            pause.frame == self.machine.cursor(),
+                            "逐帧前暂停帧发生变化"
+                        );
                     }
                     self.session.pulse()?;
                     self.machine.completed(Completion::PulseSent);
@@ -310,6 +373,7 @@ impl<'a> Runner<'a> {
                     // 到达目标帧后，在稳定等待期间持续读取尺子，而不是盲等后继续使用
                     // Machine 的旧游标。尺子是绝对帧的唯一真源；若它已经越过目标帧，
                     // 必须在任何鼠标或 AFA 输入发出前中止。
+                    let action_watermark = self.machine.last_frame_id();
                     let mut min_frame_id = match wait_for_action_dispatch_ready(
                         self.frames,
                         &self.cancel,
@@ -324,6 +388,12 @@ impl<'a> Runner<'a> {
                             return Err(error);
                         }
                     };
+                    if matches!(self.run_mode, RunMode::Module(_)) {
+                        anyhow::ensure!(
+                            min_frame_id > action_watermark,
+                            "动作前未收到新尺子样本，未派发输入"
+                        );
+                    }
                     if action.kind == ActionType::Deploy {
                         min_frame_id = match self.ensure_deploy_binding(
                             &action.name,
@@ -346,17 +416,35 @@ impl<'a> Runner<'a> {
                         let frames = self.frames;
                         let machine = &mut self.machine;
                         self.session.execute(&action, || {
+                            anyhow::ensure!(
+                                !self.cancel.load(Ordering::Acquire),
+                                "已停止，未派发新动作"
+                            );
+                            if let RunMode::Module(start) = &self.run_mode {
+                                anyhow::ensure!(start.valid(frames), "战斗或窗口已变化");
+                            }
                             confirmation_min_frame_id = verify_action_dispatch_now(
                                 frames,
                                 action.frame,
                                 confirmation_min_frame_id,
                                 |frame_id| machine.acknowledge_frame_id(frame_id),
                             )?;
+                            self.pending = Some(index);
                             Ok(())
                         })
                     };
                     match execution {
                         Ok(()) => {
+                            if let RunMode::Module(start) = &self.run_mode {
+                                log::info!(
+                                    "模块 #{} 第 {} 步 F{} {} 派发返回，水位 {}",
+                                    start.id,
+                                    index + 1,
+                                    action.frame,
+                                    action.kind,
+                                    confirmation_min_frame_id
+                                );
+                            }
                             if !matches!(action.kind, ActionType::Output) {
                                 if let Err(error) =
                                     self.confirm_action(action.frame, confirmation_min_frame_id)
@@ -391,6 +479,21 @@ impl<'a> Runner<'a> {
                                     action.frame
                                 ));
                             }
+                            if let RunMode::Module(start) = &self.run_mode {
+                                anyhow::ensure!(start.valid(self.frames), "确认时窗口或连接已改变");
+                                let mut field = start.field.lock().unwrap();
+                                field.record(&action, start.id, true);
+                                field.pause = self.frames.epoch().pause;
+                                log::info!(
+                                    "模块 #{} 第 {} 步 F{} 尺子确认，样本 {}",
+                                    start.id,
+                                    index + 1,
+                                    action.frame,
+                                    self.machine.last_frame_id()
+                                );
+                            }
+                            self.pending = None;
+                            self.confirmed += 1;
                             let _ = self.events.send(Progress::ActionDone { index });
                             self.machine.completed(Completion::ActionExecuted);
                         }
@@ -402,6 +505,13 @@ impl<'a> Runner<'a> {
                 }
 
                 Command::Finish => {
+                    if matches!(self.run_mode, RunMode::Module(_)) {
+                        let final_pause = Pause::capture(self.frames)?;
+                        anyhow::ensure!(
+                            final_pause.frame == self.machine.cursor(),
+                            "最终暂停帧已变化"
+                        );
+                    }
                     self.note(format!(
                         "全部动作已确认（最后目标帧 {}），不再发送任何输入",
                         self.machine.cursor()
@@ -420,7 +530,17 @@ impl<'a> Runner<'a> {
         action_frame: i64,
         min_frame_id: u64,
     ) -> Result<u64> {
+        let before_binding = if matches!(self.run_mode, RunMode::Module(_)) {
+            let pause = Pause::capture(self.frames)?;
+            anyhow::ensure!(pause.frame == action_frame, "绑定前目标帧已变化");
+            Some(pause)
+        } else {
+            None
+        };
         if self.session.deploy_target_visible(target)? {
+            if let Some(pause) = before_binding {
+                pause.check(self.frames)?;
+            }
             return Ok(min_frame_id);
         }
 
@@ -440,9 +560,16 @@ impl<'a> Runner<'a> {
         self.note(format!(
             "延迟绑定完成；请将游戏切回前台（目标 F{action_frame}，ruler watermark={focus_watermark}）"
         ));
-        self.wait_for_game_focus()?;
-        self.session.park_cursor();
-        let frame_id = self.wait_for_action_focus_sample(focus_watermark, action_frame)?;
+        let frame_id = if let RunMode::Module(start) = &self.run_mode {
+            let pause = before_binding
+                .ok_or_else(|| anyhow!("缺少绑定前样本"))?
+                .check(self.frames)?;
+            self.module_focus(start, pause)?.frame_id
+        } else {
+            self.wait_for_game_focus()?;
+            self.session.park_cursor();
+            self.wait_for_action_focus_sample(focus_watermark, action_frame)?
+        };
         self.machine.acknowledge_frame_id(frame_id);
 
         if !self.session.deploy_target_visible(target)? {
@@ -502,8 +629,78 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// 绑定面板会短暂夺走前台。这里只尝试一次系统前台切换；失败后等待用户手动
+    fn module_focus(&self, start: &ModuleStart, locked: Pause) -> Result<FrameView> {
+        self.emit_startup(StartupPhase::WaitingGameFocus);
+        await_module_focus(
+            self.frames,
+            locked,
+            &self.cancel,
+            || {
+                anyhow::ensure!(
+                    start.valid(self.frames)
+                        && self.session.window == start.window
+                        && self.session.geometry == start.geometry,
+                    "模块窗口、尺寸、缩放或连接已变化"
+                );
+                Ok(start.window.is_foreground())
+            },
+            Instant::now,
+            precise_sleep,
+        )?;
+        self.session.afa.revalidate()?;
+        self.emit_startup(StartupPhase::VerifyingTakeover);
+        let watermark = locked.check(self.frames)?;
+        let view = await_module_sample(
+            self.frames,
+            watermark,
+            &self.cancel,
+            POST_FOCUS_SAMPLE_TIMEOUT,
+        )?;
+        anyhow::ensure!(
+            start.valid(self.frames) && start.window.is_foreground(),
+            "接管前游戏窗口变化或失焦"
+        );
+        self.note(format!(
+            "模块 #{} 接管 F{} · 触发样本 {} · 焦点水位 {} · 新样本 {}",
+            start.id, view.elapsed, start.pause.sample, watermark.sample, view.frame_id
+        ));
+        Ok(view)
+    }
+
     fn prepare_takeover(&mut self) -> Result<FrameView> {
+        if let RunMode::Module(start) = &self.run_mode {
+            let mut view = self.module_focus(start, start.pause)?;
+            if self
+                .machine
+                .copilot()
+                .actions
+                .iter()
+                .any(|action| action.kind == ActionType::Deploy)
+            {
+                self.emit_startup(StartupPhase::BindingFormation);
+                (self.binder)(
+                    self.session,
+                    BindingRequest::Startup {
+                        mode: BindingMode::InteractiveAllowed,
+                    },
+                    &self.cancel,
+                )?;
+                view = self.module_focus(start, start.pause)?;
+            }
+            let last = start.field.lock().unwrap().last_deploy;
+            if last.is_some_and(|time| time.elapsed() < POST_DEPLOY_SETTLE) {
+                wait_for_post_deploy_settle(
+                    self.frames,
+                    &self.cancel,
+                    view.elapsed,
+                    view.frame_id,
+                    POST_DEPLOY_SETTLE,
+                    |_| {},
+                )?;
+                return self.module_focus(start, start.pause);
+            }
+            return Ok(view);
+        }
         let next_action = self
             .machine
             .target()
@@ -774,7 +971,10 @@ impl<'a> Runner<'a> {
                             self.machine.cursor(),
                             self.machine.phase().zh(),
                         ));
-                        if s.cursor_blocked && !parked_for_cursor {
+                        if s.cursor_blocked
+                            && !parked_for_cursor
+                            && !matches!(self.run_mode, RunMode::Module(_))
+                        {
                             parked_for_cursor = true;
                             self.session.park_cursor();
                             self.note("检测到鼠标正遮挡费用条，已自动移到安全区并重试".into());
@@ -1189,6 +1389,61 @@ pub fn to_view(snapshot: &Snapshot) -> FrameView {
     }
 }
 
+/// 补参数与人工绑定的耗时不占用焦点交接的 15 秒。单独注入时钟以回放超时。
+fn await_module_focus(
+    frames: &dyn FrameSource,
+    locked: Pause,
+    cancel: &AtomicBool,
+    mut foreground: impl FnMut() -> Result<bool>,
+    mut clock: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> Result<()> {
+    let deadline = clock() + GAME_FOCUS_TIMEOUT;
+    loop {
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "模块已取消");
+        locked.check(frames)?;
+        anyhow::ensure!(clock() < deadline, "等待游戏前台超时，未发送输入");
+        if foreground()? {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(40));
+    }
+}
+
+fn await_module_sample(
+    frames: &dyn FrameSource,
+    watermark: Pause,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<FrameView> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "已取消模块");
+        watermark.check(frames)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "焦点交接后未收到新样本");
+        match frames.wait_next(watermark.sample, remaining.min(Duration::from_millis(100))) {
+            Ok(snapshot) => {
+                let view = to_view(&snapshot);
+                anyhow::ensure!(!cancel.load(Ordering::Acquire), "已取消模块");
+                watermark.check(frames)?;
+                anyhow::ensure!(
+                    view.frame_id > watermark.sample
+                        && view.elapsed == watermark.frame
+                        && view.in_battle
+                        && view.trustworthy
+                        && view.one_x
+                        && view.paused == Some(true),
+                    "焦点交接样本无效或起点已变化"
+                );
+                return Ok(view);
+            }
+            Err(FrameError::Timeout(_)) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1202,6 +1457,109 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn module_focus_timeout_and_cancellation_are_zero_input() {
+        let frames = FakeFrameSource::new([snapshot_json("1x_paused", 1280, 1, true)]);
+        frames.wait_next(0, Duration::ZERO).unwrap();
+        let locked = Pause::capture(&frames).unwrap();
+        let now = std::cell::Cell::new(Instant::now());
+        let start = now.get();
+        let cancelled = AtomicBool::new(false);
+        let error = await_module_focus(
+            &frames,
+            locked,
+            &cancelled,
+            || Ok(false),
+            || now.get(),
+            |delta| now.set(now.get() + delta),
+        )
+        .unwrap_err();
+        assert_eq!(now.get() - start, GAME_FOCUS_TIMEOUT);
+        assert!(error.to_string().contains("超时"));
+        assert!(await_module_focus(
+            &frames,
+            locked,
+            &cancelled,
+            || Ok(false),
+            || now.get(),
+            |_| cancelled.store(true, Ordering::Release)
+        )
+        .is_err());
+        assert!(frames.sent.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn module_takes_over_at_zero_index_even_when_first_action_is_delayed() {
+        let job = Copilot::parse(include_str!("../../../examples/test1.json")).unwrap();
+        let mode = RunMode::Module(ModuleStart {
+            id: 1,
+            pause: Pause {
+                frame: 0,
+                sample: 1,
+                epoch: Default::default(),
+            },
+            window: repl_capture::GameWindow::from_raw(0),
+            geometry: repl_capture::ClientGeometry {
+                width: 1280,
+                height: 720,
+                origin: repl_core::Point::ZERO,
+            },
+            dpi: 96,
+            field: Default::default(),
+        });
+        assert_eq!(mode.assumed_action_count(), 0);
+        for base in [0, 1280] {
+            let mut job = job.clone();
+            for action in &mut job.actions {
+                action.frame += base + 20;
+            }
+            let mut machine = mode.create_machine(job, &Config::default());
+            assert!(machine.take_over(&to_view(&snapshot_json("1x_paused", base, 2, true))));
+            assert_eq!(machine.target(), Some(base + 30));
+            assert_eq!(machine.continuation_cutoff(), None);
+        }
+    }
+    #[test]
+    fn module_requires_same_fresh_pause_before_even_a_delayed_first_action() {
+        for base in [0, 1280] {
+            for (state, delta, allowed) in [
+                ("1x_paused", 0, true),
+                ("1x_paused", 1, false),
+                ("2x_paused", 0, false),
+                ("1x_running", 0, false),
+                ("not_in_battle", 0, false),
+            ] {
+                let frames = FakeFrameSource::new([
+                    snapshot_json("1x_paused", base, 1, true),
+                    snapshot_json(state, base + delta, 2, true),
+                ]);
+                frames.wait_next(0, Duration::ZERO).unwrap();
+                let pause = Pause::capture(&frames).unwrap();
+                assert_eq!(
+                    await_module_sample(
+                        &frames,
+                        pause,
+                        &AtomicBool::new(false),
+                        Duration::from_millis(20)
+                    )
+                    .is_ok(),
+                    allowed
+                );
+                assert!(frames.sent.lock().unwrap().is_empty());
+            }
+            let frames = FakeFrameSource::new([snapshot_json("1x_paused", base, 1, true); 1]);
+            frames.wait_next(0, Duration::ZERO).unwrap();
+            let pause = Pause::capture(&frames).unwrap();
+            for cancelled in [true, false] {
+                assert!(await_module_sample(
+                    &frames,
+                    pause,
+                    &AtomicBool::new(cancelled),
+                    Duration::from_millis(1)
+                )
+                .is_err());
+            }
+        }
+    }
     #[test]
     fn snapshot_maps_to_view() {
         let v = to_view(&snapshot_json("1x_paused", 42, 7, true));

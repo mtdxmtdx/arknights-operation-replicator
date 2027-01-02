@@ -1,0 +1,66 @@
+{
+  "kind": "operation_module",
+  "schema_version": 1,
+  "id": "short-block",
+  "revision": 1,
+  "title": "临时阻挡",
+  "stage": {
+    "mode": "any"
+  },
+  "parameters": [
+    {
+      "id": "blocker",
+      "label": "干员",
+      "type": "operator",
+      "default": "砾"
+    },
+    {
+      "id": "tile",
+      "label": "部署格",
+      "type": "tile",
+      "required": true
+    },
+    {
+      "id": "facing",
+      "label": "方向",
+      "type": "direction",
+      "default": "Right"
+    },
+    {
+      "id": "duration",
+      "label": "持续帧数",
+      "type": "frames",
+      "default": 15,
+      "min": 0
+    }
+  ],
+  "actions": [
+    {
+      "id": "place",
+      "at": 0,
+      "type": "Deploy",
+      "name": {
+        "param": "blocker"
+      },
+      "location": {
+        "param": "tile"
+      },
+      "direction": {
+        "param": "facing"
+      }
+    },
+    {
+      "id": "withdraw",
+      "at": {
+        "after": "place",
+        "delta": {
+          "param": "duration"
+        }
+      },
+      "type": "Retreat",
+      "target": {
+        "deployment": "place"
+      }
+    }
+  ]
+}

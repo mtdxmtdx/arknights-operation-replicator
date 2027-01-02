@@ -297,6 +297,17 @@ impl EditorState {
         Ok((self.document.actions().len() - skipped, skipped))
     }
 
+    pub fn insert_module(
+        &mut self,
+        expansion: &repl_core::operation_module::Expansion,
+        mode: repl_core::operation_module::InsertMode,
+    ) -> Result<(), String> {
+        let before = self.snapshot();
+        self.document.insert_expansion(expansion, mode)?;
+        self.commit(before);
+        Ok(())
+    }
+
     fn edit(&mut self, operation: impl FnOnce(&mut JobDocument)) {
         let before = self.snapshot();
         operation(&mut self.document);

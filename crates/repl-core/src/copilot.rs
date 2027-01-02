@@ -195,6 +195,11 @@ impl Copilot {
     pub fn parse(json: &str) -> Result<Self, CopilotError> {
         let raw: serde_json::Value = serde_json::from_str(json)?;
 
+        if raw["kind"] == "operation_module"
+            || crate::operation_module::contains_relative(&raw["actions"])
+        {
+            return Err(CopilotError::RelativeModule);
+        }
         let stage_name = raw
             .get("stage_name")
             .and_then(serde_json::Value::as_str)
@@ -430,6 +435,8 @@ fn parse_direction(raw: &str) -> Direction {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CopilotError {
+    #[error("请在操作模块页打开相对帧文件")]
+    RelativeModule,
     #[error("作业 JSON 解析失败：{0}")]
     Json(#[from] serde_json::Error),
     #[error("作业缺少必填字段 `{0}`")]

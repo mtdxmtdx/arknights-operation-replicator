@@ -1,0 +1,37 @@
+{
+  "kind": "operation_module",
+  "schema_version": 1,
+  "id": "double",
+  "revision": 1,
+  "title": "同帧双开",
+  "stage": {
+    "mode": "any"
+  },
+  "parameters": [
+    {
+      "id": "second",
+      "type": "target",
+      "label": "第二个技能格",
+      "required": true
+    }
+  ],
+  "actions": [
+    {
+      "id": "first",
+      "type": "Skill",
+      "at": 0,
+      "location": [
+        3,
+        2
+      ]
+    },
+    {
+      "id": "next",
+      "type": "Skill",
+      "at": 0,
+      "target": {
+        "param": "second"
+      }
+    }
+  ]
+}

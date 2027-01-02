@@ -84,6 +84,8 @@ impl Diagnostic {
 
 #[derive(Debug, thiserror::Error)]
 pub enum JobDocumentError {
+    #[error("请在操作模块页打开相对帧文件")]
+    RelativeModule,
     #[error("作业 JSON 解析失败：{0}")]
     Json(#[from] serde_json::Error),
     #[error("作业 JSON 顶层必须是对象")]
@@ -128,6 +130,15 @@ impl JobDocument {
         let Value::Object(root) = value else {
             return Err(JobDocumentError::RootNotObject);
         };
+        if root
+            .get("kind")
+            .is_some_and(|kind| kind == "operation_module")
+            || root
+                .get("actions")
+                .is_some_and(crate::operation_module::contains_relative)
+        {
+            return Err(JobDocumentError::RelativeModule);
+        }
         let action_count = root
             .get("actions")
             .and_then(Value::as_array)
@@ -601,6 +612,96 @@ impl JobDocument {
                 .unwrap_or_default()
                 .to_owned(),
         }
+    }
+
+    /// 先在完整副本上插入、排序、校验。旧动作的内部标识和扩展字段全部保留。
+    pub fn insert_expansion(
+        &mut self,
+        expansion: &crate::operation_module::Expansion,
+        mode: crate::operation_module::InsertMode,
+    ) -> Result<(), String> {
+        let job = expansion.job()?;
+        let point = expansion.insertion_point()?;
+        if self.stage_name() != job.stage_name {
+            return Err("作业和模块的关卡不同".into());
+        }
+        let mut draft = self.clone();
+        let shift = mode == crate::operation_module::InsertMode::Shift && expansion.duration > 0;
+        let mut added = Vec::new();
+        let mut added_ids = Vec::new();
+        for row in &expansion.rows {
+            let mut item = row.action.clone();
+            if let Some(Value::Object(extensions)) =
+                item.as_object_mut().unwrap().remove("extensions")
+            {
+                let map = item.as_object_mut().unwrap();
+                for (key, value) in extensions {
+                    if !matches!(
+                        key.as_str(),
+                        "frame"
+                            | "type"
+                            | "name"
+                            | "direction"
+                            | "location"
+                            | "doc"
+                            | "target"
+                            | "at"
+                    ) {
+                        map.entry(key).or_insert(value);
+                    }
+                }
+            }
+            added.push(item);
+            added_ids.push(ActionId(draft.next_action_id));
+            draft.next_action_id += 1;
+        }
+        let original = ensure_array(&mut draft.root, "actions");
+        if shift {
+            for action in original.iter_mut() {
+                let f = action_frame(action).ok_or("原作业缺少帧号")?;
+                if f >= point {
+                    action["frame"] = serde_json::json!(f
+                        .checked_add(expansion.duration)
+                        .ok_or("顺延帧数溢出")?);
+                }
+            }
+            added.append(original);
+            *original = added;
+            added_ids.append(&mut draft.action_ids);
+            draft.action_ids = added_ids;
+        } else {
+            original.append(&mut added);
+            draft.action_ids.append(&mut added_ids);
+        }
+        for op in &job.opers {
+            if !draft.operator_names().contains(&op.name) {
+                draft.add_operator(&op.name, op.skill);
+            }
+        }
+        for name in job.deploy_target_names() {
+            if !draft.target_names().contains(&name) {
+                draft.add_deferred_target(name)
+            }
+        }
+        draft.sort_actions_stably();
+        let compiled = draft.compile().map_err(|e| e.to_string())?;
+        let mut occupied = std::collections::HashMap::new();
+        for action in compiled.actions {
+            if action.kind == ActionType::Deploy {
+                let loc = action.location.unwrap();
+                if occupied.insert(loc, action.name).is_some() {
+                    return Err(format!("F{} 格子 {loc} 重复部署", action.frame));
+                }
+            } else if action.kind == ActionType::Retreat {
+                if let Some(loc) = action.location {
+                    occupied.remove(&loc);
+                } else {
+                    occupied.retain(|_, name| *name != action.name);
+                }
+            }
+        }
+        *self = draft;
+        Ok(())
     }
 
     fn sort_actions_stably(&mut self) {
