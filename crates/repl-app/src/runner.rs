@@ -250,6 +250,7 @@ impl<'a> Runner<'a> {
     }
 
     fn pump(&mut self) -> Result<()> {
+        let mut last_pulse = None;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 self.machine.user_abort();
@@ -288,11 +289,16 @@ impl<'a> Runner<'a> {
                     if self.machine.phase() == Phase::Stepping {
                         precise_sleep(SLOW_STEP_PAUSE);
                     }
+                    // 等待期间上一发可能才生效。先让状态机消费新读数，禁止按旧游标补发。
+                    if !pulse_still_needed(self.frames, &self.cancel, &mut self.machine)? {
+                        continue;
+                    }
                     self.session.pulse()?;
+                    last_pulse = Some(Instant::now());
                     self.machine.completed(Completion::PulseSent);
                 }
 
-                Command::AwaitFrame { timeout } => self.await_frame(timeout)?,
+                Command::AwaitFrame { timeout } => self.await_frame(timeout, last_pulse)?,
 
                 Command::Execute { index } => {
                     let action = self.machine.copilot().actions[index].clone();
@@ -734,7 +740,7 @@ impl<'a> Runner<'a> {
     /// 运行期等待尺子样本。开局接管已经在 [`Self::prepare_takeover`] 完成；
     /// 这里仅处理巡航、暂停确认和脉冲收尾，绝不发送开局暂停输入。
     ///
-    fn await_frame(&mut self, timeout: Duration) -> Result<()> {
+    fn await_frame(&mut self, timeout: Duration, last_pulse: Option<Instant>) -> Result<()> {
         let mut deadline = Instant::now() + timeout;
         // 鼠标遮挡费用条导致的等待失败可以自愈一次：挪开鼠标、重置期限重等。
         let mut parked_for_cursor = false;
@@ -791,7 +797,8 @@ impl<'a> Runner<'a> {
             ) {
                 Ok(snapshot) => {
                     let view = to_view(&snapshot);
-                    let accepted = self.machine.observe(&view);
+                    let age = last_pulse.map_or(Duration::MAX, |sent| sent.elapsed());
+                    let accepted = self.machine.observe_with_pulse_age(&view, age);
                     if self.machine.phase() == Phase::Aborted {
                         return Ok(()); // 下一轮 next_command 会返回 Abort
                     }
@@ -814,6 +821,58 @@ impl<'a> Runner<'a> {
                 Err(e) => return Err(anyhow!("{e}")),
             }
         }
+    }
+}
+
+/// 从等待结束时的最新帧号往后取样。即使已见目标帧，也要等游戏重新暂停，
+/// 避免在上一发的 running 阶段误补 Pause。超时、取消、越帧均不发送按键。
+fn pulse_still_needed(
+    frames: &dyn FrameSource,
+    cancel: &AtomicBool,
+    machine: &mut Machine,
+) -> Result<bool> {
+    let deadline = Instant::now() + repl_core::machine::AWAIT_TIMEOUT;
+    if let Some(id) = frames.latest().and_then(|s| s.frame_id) {
+        machine.acknowledge_frame_id(id);
+    }
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            machine.user_abort();
+            return Ok(false);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            machine.frame_timeout();
+            return Ok(false);
+        }
+        let snapshot = match frames.wait_next(
+            machine.last_frame_id(),
+            remaining.min(Duration::from_millis(100)),
+        ) {
+            Ok(s) => s,
+            Err(FrameError::Timeout(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let view = to_view(&snapshot);
+        let accepted = machine.observe(&view);
+        if machine.phase() == Phase::Aborted {
+            return Ok(false);
+        }
+        if !accepted || view.battle_state != "1x_paused" {
+            continue;
+        }
+        if frames
+            .latest()
+            .and_then(|s| s.frame_id)
+            .is_some_and(|id| id > view.frame_id)
+        {
+            continue;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            machine.user_abort();
+            return Ok(false);
+        }
+        return Ok(matches!(machine.next_command(), Command::Pulse));
     }
 }
 
@@ -1189,6 +1248,85 @@ mod tests {
                  "isRunning":{running},"currentFrame":3,"cursorBlocked":false}}"#
         ))
         .unwrap()
+    }
+
+    fn one_step_left() -> Machine {
+        let job = Copilot::parse(
+            r#"{
+            "stage_name":"1-7",
+            "frame_replicator":{"after_last_action":"pause"},
+            "opers":[{"name":"桃金娘"}],
+            "actions":[{"type":"Retreat","frame":1493,"name":"桃金娘","location":[9,1]}]
+        }"#,
+        )
+        .unwrap();
+        let mut m = Machine::new(job);
+        assert!(m.take_over(&to_view(&snapshot_json("1x_paused", 1492, 7409, true))));
+        assert_eq!(m.next_command(), Command::Pulse);
+        m
+    }
+
+    #[test]
+    fn two_stale_pauses_do_not_trigger_an_extra_pulse_at_1493() {
+        let mut m = one_step_left();
+        m.completed(Completion::PulseSent);
+        for (id, state, elapsed, ms) in [
+            (7439, "1x_paused", 1492, 5),
+            (7440, "1x_paused", 1492, 21),
+            (7441, "1x_running", 1493, 37),
+        ] {
+            let view = to_view(&snapshot_json(state, elapsed, id, true));
+            assert!(m.observe_with_pulse_age(&view, Duration::from_millis(ms)));
+            assert!(matches!(m.next_command(), Command::AwaitFrame { .. }));
+        }
+        let paused = to_view(&snapshot_json("1x_paused", 1493, 7443, true));
+        assert!(m.observe_with_pulse_age(&paused, Duration::from_millis(74)));
+        assert_eq!(m.next_command(), Command::Execute { index: 0 });
+        assert_eq!(m.tuner().pulses, 1);
+    }
+
+    #[test]
+    fn late_target_during_step_delay_cancels_pending_pulse() {
+        let mut m = one_step_left();
+        let frames = FakeFrameSource::new([
+            snapshot_json("1x_paused", 1492, 7440, true),
+            snapshot_json("1x_running", 1493, 7441, true),
+            snapshot_json("1x_paused", 1493, 7443, true),
+        ]);
+        // 500ms 等待结束时，缓存仍可能是上一次暂停。
+        frames.wait_next(7409, Duration::ZERO).unwrap();
+        assert!(!pulse_still_needed(&frames, &AtomicBool::new(false), &mut m).unwrap());
+        assert_eq!(m.last_frame_id(), 7443);
+        assert_eq!(m.next_command(), Command::Execute { index: 0 });
+    }
+
+    #[test]
+    fn pulse_preflight_requires_fresh_pause_below_target() {
+        let mut m = one_step_left();
+        let frames = FakeFrameSource::new([
+            snapshot_json("1x_paused", 1492, 7409, true),
+            snapshot_json("1x_paused", 1492, 7410, false),
+            snapshot_json("1x_paused", 1492, 7411, true),
+        ]);
+        assert!(pulse_still_needed(&frames, &AtomicBool::new(false), &mut m).unwrap());
+        assert_eq!(m.last_frame_id(), 7411);
+    }
+
+    #[test]
+    fn pulse_preflight_blocks_cancellation_and_overshoot() {
+        for cancelled in [false, true] {
+            let mut m = one_step_left();
+            let frames = FakeFrameSource::new([snapshot_json("1x_paused", 1494, 7410, true)]);
+            assert!(!pulse_still_needed(&frames, &AtomicBool::new(cancelled), &mut m).unwrap());
+            if cancelled {
+                assert!(matches!(m.abort_reason(), Some(AbortReason::UserAborted)));
+            } else {
+                assert!(matches!(
+                    m.abort_reason(),
+                    Some(AbortReason::OvershotTarget { actual: 1494, .. })
+                ));
+            }
+        }
     }
 
     #[test]
